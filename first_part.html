@@ -55,8 +55,15 @@
 
     .buttons {
       display: flex;
+      align-items: center;
       gap: 12px;
       flex-wrap: wrap;
+    }
+
+    .primary-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
     }
 
     .language-select {
@@ -77,9 +84,16 @@
       transition: 0.15s ease;
     }
 
+    .primary-controls button {
+      min-width: 136px;
+      min-height: 56px;
+      font-size: 1.05rem;
+    }
+
     button:hover { transform: translateY(-1px); }
     #startBtn { background: var(--primary); color: #041a2b; }
     #stopBtn { background: #334155; color: var(--text); }
+    #testPromptBtn { background: #a7f3d0; color: #064e3b; }
 
     .content {
       display: grid;
@@ -320,7 +334,6 @@
 
     }
   </style>
-  <script src="./vendor/onnxruntime/ort.min.js"></script>
   <script src="./vendor/tensorflow/tf.min.js"></script>
   <script src="./vendor/tensorflow/coco-ssd.min.js"></script>
 </head>
@@ -341,8 +354,13 @@
           <option value="coco">COCO-SSD 後備</option>
         </select>
         <span id="voiceStatus" class="small">正在載入語音...</span>
-        <button id="startBtn">開始偵測</button>
-        <button id="stopBtn">停止</button>
+        <div class="primary-controls" aria-label="主要偵測控制">
+          <button id="startBtn" type="button" aria-label="開始障礙物偵測">開始偵測</button>
+          <button id="stopBtn" type="button" aria-label="停止障礙物偵測">停止</button>
+          <button id="testPromptBtn" type="button" aria-label="播放廣東話提示音">播放提示音</button>
+        </div>
+        <span id="promptStatus" class="small" role="status" aria-live="polite">提示音使用本機音檔</span>
+        <button id="backendSwitchBtn" type="button" hidden aria-label="切換偵測引擎">切換偵測模式</button>
       </div>
     </div>
     <div id="offlineStatus" class="offline-status" role="status" aria-live="polite">
@@ -403,7 +421,7 @@
         </div>
 
         <div class="status">
-          <span class="badge"><span id="statusDot" class="dot"></span><span id="statusText">待機中</span></span>
+          <span class="badge"><span id="statusDot" class="dot"></span><span id="statusText" role="status" aria-live="polite">待機中</span></span>
           <span id="lastAlert" style="color: var(--muted);">尚未偵測</span>
         </div>
       </div>
@@ -436,7 +454,7 @@
 
         <div class="metric">
           <div class="label">警報內容</div>
-          <div class="warning-text" id="warningText">系統已就緒</div>
+          <div class="warning-text" id="warningText" role="status" aria-live="polite" aria-atomic="true">系統已就緒</div>
         </div>
 
         <div class="metric">
@@ -462,6 +480,8 @@
     video.playsInline = true;
 
     const overlay = document.getElementById('overlay');
+    const localCropCanvas = document.createElement('canvas');
+    const localCropContext = localCropCanvas.getContext('2d', { willReadFrequently: true });
     const statusText = document.getElementById('statusText');
     const statusDot = document.getElementById('statusDot');
     const riskValue = document.getElementById('riskValue');
@@ -487,6 +507,9 @@
     const kimiBtn = document.getElementById('kimiBtn');
     const kimiStatus = document.getElementById('kimiStatus');
     const kimiResult = document.getElementById('kimiResult');
+    const backendSwitchBtn = document.getElementById('backendSwitchBtn');
+    const testPromptBtn = document.getElementById('testPromptBtn');
+    const promptStatus = document.getElementById('promptStatus');
 
     let stream = null;
     let animationId = null;
@@ -499,33 +522,68 @@
     let modelPromise = null;
     let modelLoadWork = null;
     let modelLoadGeneration = 0;
-    let yoloModelCache = null;
     let detecting = false;
     let calibrationInProgress = false;
     let calibrationGeneration = 0;
     let activeInferenceWork = null;
     let activeSession = 0;
+    let cameraGeneration = 0;
+    let visionWorker = null;
+    let depthVisionWorker = null;
+    let visionMode = null;
+    let visionRequestSequence = 0;
+    let pendingVisionRequests = new Map();
+    let visionBackendReady = false;
+    let visionAcceptResults = false;
+    let wasmFallbackLocked = false;
+    let backendSwitchInProgress = false;
     let nextDetectionDelay = 1000 / 10;
     let lastInferenceMs = 0;
     let movementRate = 0;
+    let angularSpeedDegPerSec = 0;
+    let lastMotionTimestamp = 0;
+    let lastAccelerometerAngles = null;
+    let accelerometerAngleOffset = null;
+    const gyroBias = { pitch: 0, roll: 0 };
+    let latestGroundSlopeDeg = null;
+    let lastGroundHeightUpdateAt = 0;
     let previousMotionData = null;
     const motionCanvas = document.createElement('canvas');
     motionCanvas.width = 64;
     motionCanvas.height = 36;
     const motionContext = motionCanvas.getContext('2d', { willReadFrequently: true });
     let audioContext = null;
+    const localPromptAudio = document.createElement('audio');
+    localPromptAudio.preload = 'auto';
+    let activeLocalPromptFinish = null;
+    let lastLocalPromptTime = 0;
+    let localPromptAudioUnlocked = false;
+    let localPromptAudioUnlocking = false;
+    let localPromptPlaybackGeneration = 0;
+    let activeLocalPromptName = null;
+    let activeLocalPromptPriority = 0;
+    const LOCAL_PROMPT_COOLDOWN_MS = 1400;
+    const LOCAL_PROMPTS = Object.freeze({
+      obstacleAhead: './assets/audio/obstacle-ahead.wav',
+      headHeightObstacle: './assets/audio/head-height-obstacle.wav',
+      distanceUncertain: './assets/audio/distance-uncertain.wav',
+      engineSwitching: './assets/audio/engine-switching.wav',
+      detectionPaused: './assets/audio/detection-paused.wav',
+      emergencyStop: './assets/audio/emergency-stop.wav',
+      approaching: './assets/audio/obstacle-approaching.wav'
+    });
     let watchdogTimer = null;
     let lastDetectionActivity = 0;
     let consecutiveInferenceTimeouts = 0;
     let lastDetectionCompletedAt = 0;
     let measuredDetectionFps = 0;
+    let frameSequence = 0;
+    const frameCanvas = document.createElement('canvas');
+    let frameContext = frameCanvas.getContext('2d');
     let trackSequence = 0;
-    let modelRecoveryInProgress = false;
-    let modelRecoveryAttempts = 0;
     let modelRecoveryDisabled = false;
     let modelRecoveryGeneration = 0;
     let consecutiveTimeoutRecoveries = 0;
-    const MAX_MODEL_RECOVERY_ATTEMPTS = 3;
     const MAX_CONSECUTIVE_TIMEOUT_RECOVERIES = 3;
     const MODEL_LOAD_TIMEOUT_MS = 20000;
     const trackedObstacles = new Map();
@@ -536,6 +594,8 @@
     let kimiBusy = false;
     let kimiLastRequest = 0;
     const KIMI_COOLDOWN_MS = 2000;
+    const APP_RELEASE_VERSION = 'v31';
+    const MIN_REPORTED_DISTANCE_CONFIDENCE = 0.5;
     const KIMI_PROXY_URL = `${window.location.protocol}//${window.location.hostname}:8787/api/kimi`;
     const experimentRecords = [];
     let cameraHeightMeters = Number(localStorage.getItem('cameraHeightMeters')) || 1.3;
@@ -550,74 +610,54 @@
     try {
       Object.assign(learnedHeights, JSON.parse(localStorage.getItem('learnedHeights') || '{}'));
     } catch (error) { /* 忽略損壞的學習資料 */ }
-    const distanceHistory = new Map();
-    const DISTANCE_HISTORY_SIZE = 5;
     const DISTANCE_EMERGENCY_METERS = 1.2;
     const DISTANCE_WARNING_METERS = 2.5;
     let lastDistancePulseTime = 0;
     let lastEstimatedDistance = null;
     let lastDetectedObject = '';
+    const pendingUiTextUpdates = new Map();
+    const UI_UPDATE_INTERVAL_MS = 180;
+    let displayedRiskRank = 0;
+    const RISK_RANKS = { '安全': 0, '低風險': 1, '中風險': 2, '高風險': 3 };
     // ── Depth Anything 深度輔助 ──
-    const DEPTH_MODEL_URL = './vendor/depth-anything/model_quantized.onnx';
     const DEPTH_INPUT_SIZE = 252;
-    const DEPTH_MEAN = [0.485, 0.456, 0.406];
-    const DEPTH_STD = [0.229, 0.224, 0.225];
-    const DEPTH_FRESH_MS = 1500;
-    const DEPTH_SLOW_MS = 600;
+    const DEPTH_FRESH_MS = 6000;
     const DEPTH_MIN_BRIGHTNESS = 22;
+    const depthCanvas = document.createElement('canvas');
+    let depthContext = depthCanvas.getContext('2d', { willReadFrequently: true });
     let depthSession = null;
     let depthProvider = null;
-    let depthInputWidth = 0;
-    let depthInputHeight = 0;
-    let latestDepthRaw = null;
+    let latestDepthDisparities = new Map();
+    let latestDepthGroundPlane = null;
     let latestDepthTime = 0;
+    let latestDepthFrameId = null;
     let latestDepthBrightness = 0;
     let depthBusy = false;
-    let depthLastRunTime = 0;
+    let depthLoading = false;
+    let depthLoadPromise = null;
+    let depthLastRunTime = -Infinity;
+    let localCropLastRunTime = -Infinity;
+    let localCropInferenceMs = 0;
     let depthInferenceMs = 0;
     let depthDisabled = false;
     let depthDisabledReason = '';
-    let depthWasmFallbackStarted = false;
     let depthLoadGeneration = 0;
+    let depthAvailable = false;
     let depthScaleFactor = Number(localStorage.getItem('depthScaleFactor')) || 0;
 
-    const CUSTOM_MODEL_URL = './models/obstacle-yolo/yolov11best.onnx';
-    const MODEL_INPUT_SIZE = 320;
-    const CUSTOM_LABELS = {
-      balcony_cage: '露台鐵籠',
-      construction_barrier: '施工路障',
-      hanging_branc: '懸空樹枝',
-      motorcycle: '電單車',
-      pedestrian_guardrail: '行人護欄',
-      protruding_signboard: '凸出招牌',
-      scaffolding: '棚架',
-      utility_pole: '電線桿'
-    };
-    const CUSTOM_MODEL_CLASSES = new Set(Object.keys(CUSTOM_LABELS));
+    let MODEL_INPUT_SIZE = 320;
+    let modelManifest = null;
+    let modelManifestPromise = null;
+    let CUSTOM_LABELS = {};
+    const CUSTOM_MODEL_CLASSES = new Set();
+    const AIRBORNE_CLASSES = new Set();
+    const THIN_DEPTH_CLASSES = new Set();
     const COCO_THREAT_CLASSES = new Set([
       'person', 'bicycle', 'motorcycle', 'car', 'bus', 'truck', 'traffic light',
       'stop sign', 'bench', 'chair', 'umbrella', 'skateboard'
     ]);
-    const CUSTOM_MODEL_HEIGHTS = {
-      balcony_cage: 1.2,
-      construction_barrier: 1.0,
-      hanging_branc: 0.6,
-      motorcycle: 1.2,
-      pedestrian_guardrail: 1.1,
-      protruding_signboard: 0.6,
-      scaffolding: 2.5,
-      utility_pole: 2.5,
-    };
-    const CUSTOM_MODEL_PRIORITY = {
-      balcony_cage: 1.1,
-      construction_barrier: 1.1,
-      hanging_branc: 1.2,
-      motorcycle: 1.0,
-      pedestrian_guardrail: 1.2,
-      protruding_signboard: 1.2,
-      scaffolding: 1.1,
-      utility_pole: 1.0
-    };
+    let CUSTOM_MODEL_HEIGHTS = {};
+    let CUSTOM_MODEL_PRIORITY = {};
     let activeModelName = '專屬 YOLO 320 ONNX 模型';
     const modelModeSelect = document.getElementById('modelModeSelect');
     let selectedModelMode = localStorage.getItem('modelMode') || 'yolo';
@@ -635,8 +675,13 @@
       iphoneSE: { name: 'iPhone SE', horizontalFovDeg: 63 }
     };
     let devicePitchDeg = 0;
+    let deviceRollDeg = 0;
     let orientationAvailable = false;
+    let rollAvailable = false;
     let orientationListenerStarted = false;
+    let motionListenerStarted = false;
+    let motionPermissionGranted = false;
+    let orientationReferenceSet = false;
     const KNOWN_HEIGHT_METERS = {
       person: 1.7,
       bicycle: 1.1,
@@ -807,9 +852,9 @@
       return getFocalLengthPixels(frameWidth);
     }
 
-    function getScenePartition(frameWidth, frameHeight) {
+    function getScenePartition(frameWidth, frameHeight, pose = null) {
       const verticalFocalLength = getVerticalFocalLengthPixels(frameWidth, frameHeight);
-      const pitchRadians = devicePitchDeg * Math.PI / 180;
+      const pitchRadians = (pose?.pitchDeg ?? devicePitchDeg) * Math.PI / 180;
       // devicePitchDeg 往下傾時為「負數」：往下看時水平線與分區線都要上移，
       // 因此三個公式都必須「加 pitchRadians」（原 2.0 版的正負號是反的）。
       const horizonY = frameHeight / 2 + Math.tan(pitchRadians) * verticalFocalLength;
@@ -821,9 +866,9 @@
       return { horizonY, groundBoundaryY, headChestBoundaryY, verticalFovDeg };
     }
 
-    function getSceneZone(prediction, frameWidth, frameHeight) {
+    function getSceneZone(prediction, frameWidth, frameHeight, pose = null) {
       const [, y, , height] = prediction.bbox;
-      const partition = getScenePartition(frameWidth, frameHeight);
+      const partition = getScenePartition(frameWidth, frameHeight, pose);
       const bottom = y + height;
       const center = y + height / 2;
       if (bottom >= partition.groundBoundaryY) return { name: 'ground', label: '地面區', partition };
@@ -831,35 +876,140 @@
       return { name: 'transition', label: '過渡區', partition };
     }
 
+    function renderPoseStatus() {
+      const pitchText = orientationAvailable
+        ? `${devicePitchDeg >= 0 ? '+' : ''}${devicePitchDeg.toFixed(1)}°`
+        : '俯仰角不可用';
+      const slopeText = Number.isFinite(latestGroundSlopeDeg)
+        ? ` | 地面坡度 ${latestGroundSlopeDeg >= 0 ? '+' : ''}${latestGroundSlopeDeg.toFixed(1)}°`
+        : '';
+      pitchValue.textContent = `${pitchText}${slopeText}`;
+    }
+
+    function wrapAngleDelta(degrees) {
+      return ((degrees + 180) % 360 + 360) % 360 - 180;
+    }
+
     function updateDevicePitch(event) {
       if (!Number.isFinite(event.beta)) return;
-      devicePitchDeg = Math.max(-80, Math.min(80, event.beta - 90));
+      const sensorPitch = Math.max(-80, Math.min(80, event.beta - 90));
+      const sensorRoll = Number.isFinite(event.gamma)
+        ? Math.max(-80, Math.min(80, event.gamma))
+        : null;
+      if (!orientationReferenceSet) {
+        devicePitchDeg = sensorPitch;
+        if (sensorRoll !== null) deviceRollDeg = sensorRoll;
+        orientationReferenceSet = true;
+      } else {
+        devicePitchDeg += wrapAngleDelta(sensorPitch - devicePitchDeg) * 0.12;
+        if (sensorRoll !== null) {
+          deviceRollDeg += wrapAngleDelta(sensorRoll - deviceRollDeg) * 0.12;
+        }
+      }
+      if (sensorRoll !== null) rollAvailable = true;
       orientationAvailable = true;
-      pitchValue.textContent = `${devicePitchDeg >= 0 ? '+' : ''}${devicePitchDeg.toFixed(1)}°`;
+      renderPoseStatus();
+    }
+
+    function updateDeviceMotion(event) {
+      const acceleration = event.accelerationIncludingGravity;
+      const rotation = event.rotationRate;
+      const now = Number.isFinite(event.timeStamp) ? event.timeStamp : performance.now();
+      const elapsed = lastMotionTimestamp > 0
+        ? Math.max(0, Math.min(0.1, (now - lastMotionTimestamp) / 1000))
+        : 0;
+      lastMotionTimestamp = now;
+
+      const pitchRate = Number.isFinite(rotation?.beta) ? rotation.beta : 0;
+      const rollRate = Number.isFinite(rotation?.gamma) ? rotation.gamma : 0;
+      const pitchRateCorrected = pitchRate - gyroBias.pitch;
+      const rollRateCorrected = rollRate - gyroBias.roll;
+      angularSpeedDegPerSec = Math.hypot(pitchRateCorrected, rollRateCorrected);
+
+      if (elapsed > 0 && rotation && orientationReferenceSet) {
+        devicePitchDeg = Math.max(-80, Math.min(80, devicePitchDeg + pitchRateCorrected * elapsed));
+        deviceRollDeg = Math.max(-80, Math.min(80, deviceRollDeg + rollRateCorrected * elapsed));
+      }
+
+      const ax = acceleration?.x;
+      const ay = acceleration?.y;
+      const az = acceleration?.z;
+      if (orientationReferenceSet && [ax, ay, az].every(Number.isFinite)) {
+        const magnitude = Math.hypot(ax, ay, az);
+        const accelPitch = Math.atan2(az, Math.hypot(ax, ay)) * 180 / Math.PI;
+        const accelRoll = Math.atan2(ax, Math.hypot(ay, az)) * 180 / Math.PI;
+        if (!accelerometerAngleOffset) {
+          accelerometerAngleOffset = {
+            pitch: devicePitchDeg - accelPitch,
+            roll: deviceRollDeg - accelRoll
+          };
+        }
+        lastAccelerometerAngles = {
+          pitch: accelPitch + accelerometerAngleOffset.pitch,
+          roll: accelRoll + accelerometerAngleOffset.roll
+        };
+        if (orientationReferenceSet && elapsed > 0
+          && magnitude > 8.8 && magnitude < 10.8 && angularSpeedDegPerSec < 80) {
+          const correction = angularSpeedDegPerSec < 8 ? 0.035 : 0.012;
+          devicePitchDeg += wrapAngleDelta(lastAccelerometerAngles.pitch - devicePitchDeg) * correction;
+          deviceRollDeg += wrapAngleDelta(lastAccelerometerAngles.roll - deviceRollDeg) * correction;
+          if (angularSpeedDegPerSec < 2) {
+            gyroBias.pitch += (pitchRate - gyroBias.pitch) * 0.01;
+            gyroBias.roll += (rollRate - gyroBias.roll) * 0.01;
+          }
+        }
+        if (orientationReferenceSet) {
+          orientationAvailable = true;
+          rollAvailable = true;
+        }
+      }
+      renderPoseStatus();
+    }
+
+    async function requestSensorPermission(sensorApi, sensorName) {
+      if (typeof sensorApi?.requestPermission !== 'function') return true;
+      try {
+        const permission = await sensorApi.requestPermission();
+        if (permission === 'granted') return true;
+        console.warn(`${sensorName} permission was not granted.`);
+        return false;
+      } catch (error) {
+        console.warn(`${sensorName} permission request failed.`, error);
+        return false;
+      }
     }
 
     async function startOrientationTracking() {
-      if (orientationListenerStarted) return;
-      if (!('DeviceOrientationEvent' in window)) {
-        pitchValue.textContent = '俯仰角不可用';
+      if (orientationListenerStarted || motionListenerStarted) return;
+      const orientationApi = window.DeviceOrientationEvent;
+      const motionApi = window.DeviceMotionEvent;
+      if (!orientationApi && !motionApi) {
+        renderPoseStatus();
         return;
       }
       try {
-        const orientationApi = window.DeviceOrientationEvent;
-        if (typeof orientationApi.requestPermission === 'function') {
-          const permission = await orientationApi.requestPermission();
-          if (permission !== 'granted') {
-            pitchValue.textContent = '俯仰角權限被拒絕';
-            return;
-          }
+        const [orientationGranted, motionGranted] = await Promise.all([
+          orientationApi ? requestSensorPermission(orientationApi, 'Device orientation') : false,
+          motionApi ? requestSensorPermission(motionApi, 'Device motion') : false
+        ]);
+        motionPermissionGranted = motionGranted;
+        if (orientationGranted && !orientationListenerStarted) {
+          window.addEventListener('deviceorientation', updateDevicePitch, true);
+          window.addEventListener('deviceorientationabsolute', updateDevicePitch, true);
+          orientationListenerStarted = true;
         }
-        window.addEventListener('deviceorientation', updateDevicePitch, true);
-        window.addEventListener('deviceorientationabsolute', updateDevicePitch, true);
-        orientationListenerStarted = true;
-        pitchValue.textContent = '等待 iPad 俯仰角...';
+        if (motionPermissionGranted && !motionListenerStarted) {
+          window.addEventListener('devicemotion', updateDeviceMotion, true);
+          motionListenerStarted = true;
+        }
+        if (!orientationListenerStarted && !motionListenerStarted) {
+          pitchValue.textContent = '姿態感測權限被拒絕';
+        } else if (!orientationAvailable) {
+          pitchValue.textContent = '等待裝置姿態資料...';
+        }
       } catch (error) {
-        console.warn('Device orientation unavailable.', error);
-        pitchValue.textContent = '俯仰角不可用';
+        console.warn('Device motion/orientation unavailable.', error);
+        renderPoseStatus();
       }
     }
 
@@ -884,14 +1034,17 @@
           calibrationStatus.textContent = '背景辨識仍在執行，請稍後再試。';
           return;
         }
-        const predictions = await detectionModel.detect(video);
+        const frame = captureFrame();
+        if (!frame) throw new Error('Camera frame is not ready for calibration');
+        const detection = await detectFrame(detectionModel, frame);
         if (calibrationId !== calibrationGeneration
           || calibrationSessionId !== activeSession || !started) return;
+        const predictions = detection.predictions;
         // 放寬限制，允許所有高信心偵測物件進行校準。
         const candidate = predictions
           .filter(prediction => prediction.score >= 0.5)
           .sort((a, b) => b.score - a.score)[0];
-          
+
         if (!candidate || candidate.bbox[3] <= 0) {
           calibrationStatus.textContent = '找不到完整物件，請把物件放在鏡頭中央後重試。';
           return;
@@ -902,10 +1055,10 @@
 
         const pixelHeight = candidate.bbox[3];
         // 修正：將校準當下的手機俯仰角算入焦距，消除不對稱誤差
-        const pitchRadians = devicePitchDeg * Math.PI / 180;
+        const pitchRadians = frame.pose.pitchDeg * Math.PI / 180;
         const pitchCompensation = Math.max(0.15, Math.cos(pitchRadians));
         cameraFocalLengthPixels = (pixelHeight * knownDistance) / (knownHeight * pitchCompensation);
-        const calibratedFov = 2 * Math.atan(video.videoWidth / (2 * cameraFocalLengthPixels)) * 180 / Math.PI;
+        const calibratedFov = 2 * Math.atan(frame.width / (2 * cameraFocalLengthPixels)) * 180 / Math.PI;
         cameraHorizontalFovDeg = calibratedFov;
         localStorage.setItem('cameraFocalLengthPixels', String(cameraFocalLengthPixels));
         localStorage.setItem('cameraHorizontalFovDeg', String(calibratedFov));
@@ -913,21 +1066,34 @@
         learnedHeights[candidate.class] = knownHeight;
         localStorage.setItem('learnedHeights', JSON.stringify(learnedHeights));
         cameraPresetSelect.value = 'custom';
-        // 深度比例校準（有深度模型時）：反推 depthScaleFactor，讓深度圖輸出轉成公尺
+        // 深度模型按需載入；校準時主動載入以免跳過深度比例校準。
         let depthCalibrated = false;
-        if (!depthDisabled && depthSession) {
+        if (!depthDisabled) {
           try {
+            if (!depthAvailable) {
+              calibrationStatus.textContent = '正在載入深度模型並校準比例...';
+              await loadDepthModel();
+            }
+            if (calibrationId !== calibrationGeneration
+              || calibrationSessionId !== activeSession || !started) return;
+            if (!depthAvailable) throw new Error('Depth model is unavailable for calibration');
             await waitForDepthIdle();
             if (calibrationId !== calibrationGeneration
               || calibrationSessionId !== activeSession || !started) return;
-            await runDepthInference();
+            const depthResult = await runDepthInference(frame, [candidate]);
             if (calibrationId !== calibrationGeneration
               || calibrationSessionId !== activeSession || !started) return;
-            const disparity = medianDisparityForBox(candidate, video.videoWidth, video.videoHeight);
+            const depthSample = depthResult?.depthSamples?.[0];
+            const disparity = depthSample?.confidence > 0
+              && Number.isFinite(depthSample.disparity)
+              ? depthSample.disparity
+              : null;
             if (disparity !== null && disparity > 0) {
               depthScaleFactor = knownDistance * disparity;
               localStorage.setItem('depthScaleFactor', String(depthScaleFactor));
               depthCalibrated = true;
+            } else {
+              throw new Error('No valid depth sample was returned for calibration');
             }
           } catch (error) {
             console.warn('Depth calibration skipped.', error);
@@ -935,7 +1101,7 @@
         }
         if (calibrationId !== calibrationGeneration
           || calibrationSessionId !== activeSession || !started) return;
-        calibrationStatus.textContent = `校準完成：視角約 ${calibratedFov.toFixed(1)}°，並已記錄「${CUSTOM_LABELS[candidate.class] || candidate.class}」實際高度 ${knownHeight.toFixed(2)} 米。${depthCalibrated ? ' 深度比例已校準。' : ''}`;
+        calibrationStatus.textContent = `校準完成：視角約 ${calibratedFov.toFixed(1)}°，並已記錄「${CUSTOM_LABELS[candidate.class] || candidate.class}」實際高度 ${knownHeight.toFixed(2)} 米。${depthCalibrated ? ' 深度比例已校準。' : '深度比例未校準，請確認深度模型可用後重試。'}`;
         addLog(`相機校準完成，視角 ${calibratedFov.toFixed(1)}°`);
       } catch (error) {
         console.error(error);
@@ -963,7 +1129,7 @@
     }
 
     function recordExperimentData({ objectName = '', distance = '', distanceRaw = '', distanceSource = '', groundTruth = '', errorPct = '', areaExpansionRate = 0 }) {
-      experimentRecords.push({
+      const record = {
         time: new Date().toISOString(),
         pitch: devicePitchDeg,
         fps: measuredDetectionFps,
@@ -974,8 +1140,20 @@
         groundTruth,
         errorPct,
         areaExpansionRate
-      });
+      };
+      experimentRecords.push(record);
       exportBtn.classList.add('ready');
+      return record;
+    }
+
+    function updateThreatExperimentRecord(record, prediction, track) {
+      if (!record) return;
+      const distance = getReliableThreatDistance(track);
+      record.object = CUSTOM_LABELS[prediction.class] || prediction.class;
+      record.distance = Number.isFinite(distance) ? distance : '';
+      record.distanceRaw = Number.isFinite(track.rawDistance) ? track.rawDistance : '';
+      record.distanceSource = track.distanceSource || '';
+      record.areaExpansionRate = track.areaExpansionRate;
     }
 
     function escapeCsvValue(value) {
@@ -1008,6 +1186,88 @@
       downloadLink.download = `obstacle-experiment-${new Date().toISOString().replace(/[:.]/g, '-')}.csv`;
       downloadLink.click();
       URL.revokeObjectURL(url);
+    }
+
+    function playLocalPrompt(promptName, urgent = false) {
+      const source = LOCAL_PROMPTS[promptName];
+      if (!source) throw new Error(`Unknown local prompt: ${promptName}`);
+      const now = Date.now();
+      const priorityPrompt = promptName === 'headHeightObstacle';
+      const priority = promptName === 'emergencyStop'
+        ? 3
+        : promptName === 'approaching' ? 2 : priorityPrompt ? 1 : 0;
+      if (activeLocalPromptName === 'emergencyStop') return Promise.resolve(null);
+      if (activeLocalPromptPriority > priority) return Promise.resolve(null);
+      if (!urgent && !priorityPrompt && now - lastLocalPromptTime < LOCAL_PROMPT_COOLDOWN_MS) {
+        return Promise.resolve(null);
+      }
+
+      localPromptPlaybackGeneration++;
+      if ((urgent || priorityPrompt) && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+      if (activeLocalPromptFinish) activeLocalPromptFinish(null);
+      localPromptAudio.pause();
+      localPromptAudio.muted = false;
+      localPromptAudio.src = source;
+      localPromptAudio.load();
+      lastLocalPromptTime = now;
+      return new Promise(resolve => {
+        let settled = false;
+        let finishTimer = null;
+        const finish = played => {
+          if (settled) return;
+          settled = true;
+          if (finishTimer) clearTimeout(finishTimer);
+          localPromptAudio.removeEventListener('ended', onEnded);
+          localPromptAudio.removeEventListener('error', onError);
+          if (activeLocalPromptFinish === finish) {
+            activeLocalPromptFinish = null;
+            activeLocalPromptName = null;
+            activeLocalPromptPriority = 0;
+          }
+          resolve(played);
+        };
+        const onEnded = () => finish(true);
+        const onError = () => {
+          console.warn(`Local prompt playback failed: ${promptName}`, localPromptAudio.error);
+          finish(false);
+        };
+        activeLocalPromptFinish = finish;
+        activeLocalPromptName = promptName;
+        activeLocalPromptPriority = priority;
+        localPromptAudio.addEventListener('ended', onEnded, { once: true });
+        localPromptAudio.addEventListener('error', onError, { once: true });
+        finishTimer = setTimeout(() => {
+          console.warn(`Local prompt playback timed out: ${promptName}`);
+          finish(false);
+        }, 8000);
+        const playback = localPromptAudio.play();
+        if (playback && typeof playback.catch === 'function') {
+          playback.then(() => {
+            localPromptAudioUnlocked = true;
+          }).catch(error => {
+            console.warn(`Local prompt playback was blocked: ${promptName}`, error);
+            finish(false);
+          });
+        } else {
+          localPromptAudioUnlocked = true;
+        }
+      });
+    }
+
+    function announcePrompt(promptName, fallbackText, urgent = false, distance = null) {
+      if (speechLanguage !== 'yue-HK') {
+        speak(fallbackText, urgent);
+        return;
+      }
+      void playLocalPrompt(promptName, urgent).then(played => {
+        if (played === false) {
+          speak(fallbackText, urgent);
+        } else if (played && Number.isFinite(distance)) {
+          speak(`約 ${distance.toFixed(1)} 米`, true);
+        }
+      });
     }
 
     function speak(text, urgent = false) {
@@ -1113,7 +1373,7 @@
       return union > 0 ? intersection / union : 0;
     }
 
-    function findMatchingTrack(prediction, frameWidth, now) {
+    function findMatchingTrack(prediction, frameWidth, frameHeight, now) {
       const [x, y, width, height] = prediction.bbox;
       const centerX = x + width / 2;
       const centerY = y + height / 2;
@@ -1123,7 +1383,7 @@
         if (track.className !== prediction.class || track.matchedAt === now) continue;
         if (now - track.time > TRACK_TIMEOUT_MS) continue;
         const iou = boundingBoxIoU(prediction.bbox, track.bbox);
-        const centerDistance = Math.hypot(centerX - track.centerX, centerY - track.centerY) / Math.max(frameWidth, video.videoHeight);
+        const centerDistance = Math.hypot(centerX - track.centerX, centerY - track.centerY) / Math.max(frameWidth, frameHeight);
         if (iou < 0.08 && centerDistance > 0.12) continue;
         const score = iou - centerDistance * 0.35;
         if (score > bestScore) {
@@ -1142,39 +1402,121 @@
       return 'center';
     }
 
-    function updateTrack(prediction, frameWidth, now) {
+    function updateTrackThreat(track, frameWidth) {
+      const corridor = track.centerX > frameWidth * 0.25 && track.centerX < frameWidth * 0.75;
+      const immediateClose = corridor
+        && track.rawDistanceConfidence >= 0.65
+        && Number.isFinite(track.rawDistance)
+        && track.rawDistance < DISTANCE_EMERGENCY_METERS;
+      const fastDistanceApproach = corridor
+        && track.distanceConfidence >= 0.65
+        && track.distanceVelocity <= -1.5;
+      const approachingFast = corridor && (
+        track.areaExpansionRate >= AREA_EXPANSION_EMERGENCY_RATE
+        || fastDistanceApproach
+      );
+      const distanceTier = Number.isFinite(track.distance)
+        ? (track.distance < DISTANCE_EMERGENCY_METERS && track.distanceConfidence >= 0.5
+            ? 'emergency'
+            : track.distance < DISTANCE_WARNING_METERS ? 'warning' : 'ambient')
+        : 'ambient';
+      track.threatLevel = immediateClose || approachingFast ? 'emergency' : distanceTier;
+      track.approachSource = fastDistanceApproach ? 'velocity' : 'area';
+      track.threatReason = immediateClose
+        ? 'distance'
+        : approachingFast ? 'approach' : distanceTier === 'ambient' ? 'ambient' : 'distance';
+    }
+
+    function getThreatDetailText(track) {
+      if (track.threatReason === 'distance') {
+        const distance = getReliableThreatDistance(track);
+        return `障礙物距離過近（${Number.isFinite(distance) ? distance.toFixed(1) : '--'} 米）`;
+      }
+      if (track.threatReason === 'approach' && track.approachSource === 'velocity') {
+        return `接近速度 ${Math.abs(track.distanceVelocity).toFixed(1)} 米/秒`;
+      }
+      return `面積膨脹率 ${(track.areaExpansionRate * 100).toFixed(0)}%/秒`;
+    }
+
+    function getThreatDisplayDistance(track) {
+      if (track.rawDistanceConfidence >= 0.65
+        && Number.isFinite(track.rawDistance)
+        && track.rawDistance < DISTANCE_EMERGENCY_METERS) return track.rawDistance;
+      return Number.isFinite(track.distance)
+        ? track.distance
+        : Number.isFinite(track.rawDistance) ? track.rawDistance : null;
+    }
+
+    function getThreatDisplayConfidence(track) {
+      return track.rawDistanceConfidence >= 0.65
+        && Number.isFinite(track.rawDistance)
+        && track.rawDistance < DISTANCE_EMERGENCY_METERS
+        ? track.rawDistanceConfidence
+        : track.distanceConfidence;
+    }
+
+    function getReliableThreatDistance(track) {
+      const distance = getThreatDisplayDistance(track);
+      return Number.isFinite(distance)
+        && getThreatDisplayConfidence(track) >= MIN_REPORTED_DISTANCE_CONFIDENCE
+        ? distance
+        : null;
+    }
+
+    function isThreatDistanceUncertain(track) {
+      return !Number.isFinite(getReliableThreatDistance(track));
+    }
+
+    function markTrackDistanceUncertain(track, capturedAt = performance.now()) {
+      track.distance = null;
+      track.distanceVelocity = 0;
+      track.distanceConfidence = 0;
+      track.rawDistance = null;
+      track.rawDistanceConfidence = 0;
+      track.distanceFilter = null;
+      track.distanceSource = 'uncertain';
+      track.distanceUncertainUntil = capturedAt + 1500;
+    }
+
+    function updateTrack(prediction, frame, now) {
+      const { width: frameWidth, height: frameHeight, pose } = frame;
       const [x, y, width, height] = prediction.bbox;
       const centerX = x + width / 2;
       const centerY = y + height / 2;
-      const previous = findMatchingTrack(prediction, frameWidth, now);
+      const previous = findMatchingTrack(prediction, frameWidth, frameHeight, now);
       const key = previous ? previous.key : `track-${++trackSequence}`;
-      const sceneZone = getSceneZone(prediction, frameWidth, video.videoHeight);
-      const distanceInfo = estimateDistanceInfo(prediction, frameWidth, video.videoHeight);
-      const distance = smoothDistance(key, distanceInfo.distance);
+      const sceneZone = getSceneZone(prediction, frameWidth, frameHeight, pose);
+      const distanceInfo = estimateDistanceInfo(prediction, frameWidth, frameHeight, frame, previous);
+      const distanceFilter = distanceInfo.source === 'uncertain'
+        ? null
+        : smoothDistance(previous?.distanceFilter || null, distanceInfo, frame.capturedAt, frame.frameId);
       const area = Math.max(1, width * height);
       const elapsedSeconds = previous ? Math.max(0.05, (now - previous.time) / 1000) : null;
       const areaExpansionRate = previous && previous.area > 0
         ? (area - previous.area) / previous.area / elapsedSeconds
         : 0;
-      const corridor = centerX > frameWidth * 0.25 && centerX < frameWidth * 0.75;
-      const approachingFast = corridor && areaExpansionRate >= AREA_EXPANSION_EMERGENCY_RATE;
-      const distanceTier = Number.isFinite(distance)
-        ? (distance < DISTANCE_EMERGENCY_METERS
-            ? 'emergency'
-            : distance < DISTANCE_WARNING_METERS ? 'warning' : 'ambient')
-        : 'ambient';
-      const threatLevel = approachingFast ? 'emergency' : distanceTier;
-      const threatReason = approachingFast ? 'approach' : distanceTier === 'ambient' ? 'ambient' : 'distance';
       const track = {
-        key, time: now, matchedAt: now, bbox: prediction.bbox.slice(), centerX, centerY, distance, sceneZone, area, areaExpansionRate, threatLevel, threatReason,
-        emergencyAlerted: threatLevel === 'emergency' && previous?.threatLevel === 'emergency'
+        key, time: now, matchedAt: now, bbox: prediction.bbox.slice(), centerX, centerY,
+        distance: distanceFilter?.distance ?? null,
+        distanceVelocity: distanceFilter?.velocity ?? 0,
+        distanceConfidence: distanceFilter?.confidence ?? 0,
+        distanceFilter,
+        sceneZone, area, areaExpansionRate,
+        emergencyAlerted: previous?.threatLevel === 'emergency'
           ? previous.emergencyAlerted
           : false,
         direction: getDirection(prediction, frameWidth),
         className: prediction.class,
         rawDistance: distanceInfo.distance,
-        distanceSource: distanceInfo.source
+        rawDistanceConfidence: distanceInfo.confidence || 0,
+        distanceSource: distanceInfo.source === 'uncertain'
+          ? 'uncertain'
+          : distanceFilter?.source || distanceInfo.source,
+        distanceUncertainUntil: distanceInfo.source === 'uncertain'
+          ? previous?.distanceSource === 'uncertain' ? previous.distanceUncertainUntil : frame.capturedAt + 1500
+          : 0
       };
+      updateTrackThreat(track, frameWidth);
       trackedObstacles.set(key, track);
       return { track, previous };
     }
@@ -1183,18 +1525,19 @@
       for (const [key, track] of trackedObstacles) {
         if (now - track.time > TRACK_TIMEOUT_MS) {
           trackedObstacles.delete(key);
-          distanceHistory.delete(key);
         }
       }
     }
 
-    function scheduleDetection(sessionId) {
+    function scheduleDetection(sessionId, frameCapturedAt = null) {
       if (sessionId !== activeSession || !started) return;
       if (animationId) clearTimeout(animationId);
+      const elapsed = frameCapturedAt === null ? 0 : performance.now() - frameCapturedAt;
+      const delay = Math.max(0, nextDetectionDelay - elapsed);
       animationId = setTimeout(() => {
         animationId = null;
         detectObstacle(sessionId);
-      }, nextDetectionDelay);
+      }, delay);
     }
 
     async function waitForInferenceIdle(timeoutMs = 5000) {
@@ -1244,6 +1587,23 @@
       }
     }
 
+    function getHeadHeightWarningText(distance, includeSlowDown = false) {
+      const hasDistance = Number.isFinite(distance);
+      if (speechLanguage === 'en-US') {
+        return hasDistance
+          ? `Head-height obstacle about ${distance.toFixed(1)} meters ahead.${includeSlowDown ? ' Please slow down.' : ''}`
+          : `Head-height obstacle ahead${includeSlowDown ? ', distance uncertain. Please slow down.' : '.'}`;
+      }
+      if (speechLanguage === 'zh-CN') {
+        return hasDistance
+          ? `前方约${distance.toFixed(1)}米有头部高度障碍物。${includeSlowDown ? '请放慢。' : ''}`
+          : `前方有头部高度障碍物${includeSlowDown ? '，距离不确定，请放慢。' : '。'}`;
+      }
+      return hasDistance
+        ? `前面約${distance.toFixed(1)}米有頭部高度障礙物。${includeSlowDown ? '請放慢。' : ''}`
+        : `前面有頭部高度障礙物${includeSlowDown ? '，距離不確定，請放慢。' : '。'}`;
+    }
+
     function handleAlert(track, previous, displayWarning) {
       try {
         const becameEmergency = track.threatLevel === 'emergency'
@@ -1264,21 +1624,54 @@
                 : speechLanguage === 'zh-CN'
                   ? '前方障礙物正在快速接近，請立即停下。'
                   : '前面障礙物正在快速接近，請即刻停低。');
-          speak(`${emergencyText} ${translatedWarning}`, true);
+          announcePrompt(
+            track.threatReason === 'distance' ? 'emergencyStop' : 'approaching',
+            `${emergencyText} ${translatedWarning}`,
+            true,
+            getReliableThreatDistance(track)
+          );
           playDirectionTone(track.direction, true);
           triggerEmergencyVibration();
-          addLog(`緊急警報：${track.threatReason === 'distance' ? '距離過近' : `面積膨脹率 ${(track.areaExpansionRate * 100).toFixed(0)}%/秒`}`);
+          addLog(`緊急警報：${getThreatDetailText(track)}`);
         } else if (becameWarning) {
-          const distanceText = Number.isFinite(track.distance) ? track.distance.toFixed(1) : '';
-          const warningText = speechLanguage === 'en-US'
-            ? `Obstacle about ${distanceText} meters ahead. Please slow down.`
-            : speechLanguage === 'zh-CN'
-              ? `前方约${distanceText}米有障碍物，请放慢。`
-              : `前面約${distanceText}米有障礙物，請放慢。`;
-          speak(warningText);
+          const distance = getReliableThreatDistance(track);
+          const headHeightThreat = track.sceneZone?.name === 'headChest'
+            || AIRBORNE_CLASSES.has(track.className);
+          const warningText = headHeightThreat
+            ? getHeadHeightWarningText(distance, true)
+            : Number.isFinite(distance)
+              ? speechLanguage === 'en-US'
+                ? `Obstacle about ${distance.toFixed(1)} meters ahead. Please slow down.`
+                : speechLanguage === 'zh-CN'
+                  ? `前方约${distance.toFixed(1)}米有障碍物，请放慢。`
+                  : `前面約${distance.toFixed(1)}米有障礙物，請放慢。`
+              : speechLanguage === 'en-US'
+                ? 'An obstacle is ahead, but its distance is uncertain. Please slow down.'
+                : speechLanguage === 'zh-CN'
+                  ? '前方检测到障碍物，距离不确定，请放慢。'
+                  : '前方偵測到障礙物，距離不確定，請放慢。';
+          const promptName = headHeightThreat
+            ? 'headHeightObstacle'
+            : isThreatDistanceUncertain(track) ? 'distanceUncertain' : 'obstacleAhead';
+          announcePrompt(promptName, warningText, false, distance);
           playDirectionTone(track.direction, true);
-          addLog(`距離警示：${distanceText} 米內有障礙物`);
-        } else if (!previous || previous.threatLevel !== 'ambient') {
+          addLog(Number.isFinite(distance)
+            ? `距離警示：約 ${distance.toFixed(1)} 米內有障礙物`
+            : '距離警示：偵測到障礙物，但距離不確定');
+        } else if (track.threatLevel === 'ambient'
+          && (!previous || previous.threatLevel !== 'ambient')) {
+          const distance = getReliableThreatDistance(track);
+          const headHeightThreat = track.sceneZone?.name === 'headChest'
+            || AIRBORNE_CLASSES.has(track.className);
+          const warningText = headHeightThreat
+            ? getHeadHeightWarningText(null)
+            : speechLanguage === 'en-US'
+              ? 'An obstacle is ahead.'
+              : speechLanguage === 'zh-CN' ? '前方有障碍物。' : '前方有障礙物。';
+          const promptName = headHeightThreat
+            ? 'headHeightObstacle'
+            : isThreatDistanceUncertain(track) ? 'distanceUncertain' : 'obstacleAhead';
+          announcePrompt(promptName, warningText, false, distance);
           playDirectionTone(track.direction);
           addLog(`環境音提示：${track.direction === 'left' ? '左方' : track.direction === 'right' ? '右方' : '正前方'}`);
         }
@@ -1292,21 +1685,52 @@
     }
 
     function setRisk(level, text) {
-      riskValue.textContent = level;
-      warningText.textContent = text;
+      const riskRank = RISK_RANKS[level];
+      const immediate = level === '切換偵測模式' || level === '辨識失效'
+        || (level === '安全' && !started)
+        || (riskRank !== undefined && riskRank > displayedRiskRank);
+      if (riskRank !== undefined) displayedRiskRank = riskRank;
+      updateUiText(riskValue, level, immediate);
+      updateUiText(warningText, text, immediate);
       if (level === '安全') {
-        statusText.textContent = '安全';
+        updateUiText(statusText, '安全', immediate);
         statusDot.className = 'dot';
       } else if (level === '中風險') {
-        statusText.textContent = '中風險';
+        updateUiText(statusText, '中風險', immediate);
         statusDot.className = 'dot warning';
       } else if (level === '低風險') {
-        statusText.textContent = '低風險';
+        updateUiText(statusText, '低風險', immediate);
+        statusDot.className = 'dot warning';
+      } else if (level === '切換偵測模式') {
+        updateUiText(statusText, level, immediate);
         statusDot.className = 'dot warning';
       } else {
-        statusText.textContent = '高風險';
+        updateUiText(statusText, '高風險', immediate);
         statusDot.className = 'dot danger';
       }
+    }
+
+    function updateUiText(element, value, immediate = false) {
+      const text = String(value);
+      const pending = pendingUiTextUpdates.get(element);
+      if (immediate) {
+        if (pending) clearTimeout(pending.timer);
+        pendingUiTextUpdates.delete(element);
+        if (element.textContent !== text) element.textContent = text;
+        return;
+      }
+      if (pending) {
+        pending.text = text;
+        return;
+      }
+      const update = {
+        text,
+        timer: window.setTimeout(() => {
+          pendingUiTextUpdates.delete(element);
+          if (element.textContent !== update.text) element.textContent = update.text;
+        }, UI_UPDATE_INTERVAL_MS)
+      };
+      pendingUiTextUpdates.set(element, update);
     }
 
     function averageBrightness(data, x, y, w, h) {
@@ -1340,33 +1764,51 @@
       return count ? diff / count : 0;
     }
 
-    function drawDetection(ctx, prediction, cachedTrack = null) {
+    function drawDetection(ctx, prediction, cachedTrack = null, frame = null) {
       const [x, y, width, height] = prediction.bbox;
       const isThreat = CUSTOM_MODEL_CLASSES.has(prediction.class);
       // 優先使用追蹤器裡「已平滑」的距離，讓預覽數字與右側面板一致；
       // 沒有追蹤記錄時才用即時估算值
       let distanceInfo;
       if (cachedTrack && Date.now() - cachedTrack.time <= TRACK_TIMEOUT_MS) {
-        distanceInfo = { distance: cachedTrack.distance, source: cachedTrack.distanceSource };
+        distanceInfo = {
+          distance: cachedTrack.distance,
+          source: cachedTrack.distanceSource,
+          confidence: cachedTrack.distanceConfidence
+        };
       } else {
-        distanceInfo = estimateDistanceInfo(prediction, ctx.canvas.width, ctx.canvas.height);
+        distanceInfo = estimateDistanceInfo(prediction, ctx.canvas.width, ctx.canvas.height, frame);
       }
       const distance = distanceInfo.distance;
-      const sceneZone = getSceneZone(prediction, ctx.canvas.width, ctx.canvas.height);
+      const reportDistance = cachedTrack
+        ? getReliableThreatDistance(cachedTrack)
+        : Number.isFinite(distance) && distanceInfo.confidence >= MIN_REPORTED_DISTANCE_CONFIDENCE
+          ? distance
+          : null;
+      const sceneZone = getSceneZone(prediction, ctx.canvas.width, ctx.canvas.height, frame?.pose);
       const label = CUSTOM_LABELS[prediction.class] || prediction.class;
       ctx.strokeStyle = isThreat ? '#ef4444' : '#22c55e';
       ctx.lineWidth = 4;
       ctx.strokeRect(x, y, width, height);
       ctx.fillStyle = isThreat ? '#ef4444' : '#22c55e';
       ctx.font = 'bold 18px Microsoft JhengHei';
-      const distanceText = Number.isFinite(distance) ? `${distance.toFixed(1)}m` : '--';
-      const sourceMark = distanceInfo.source === 'ground' ? '(地面)'
-        : distanceInfo.source === 'depth' ? '(深度)' : '(高度)';
+      const distanceText = Number.isFinite(reportDistance)
+        ? `${reportDistance.toFixed(1)}m`
+        : cachedTrack || distanceInfo.source === 'uncertain' || Number.isFinite(distance)
+          ? '不確定'
+          : '--';
+      const sourceName = distanceInfo.source === 'ground' ? '地面'
+        : distanceInfo.source === 'depth' ? '深度'
+          : distanceInfo.source === 'uncertain' ? ''
+            : '高度';
+      const sourceMark = sourceName && Number.isFinite(distanceInfo.confidence)
+        ? `(${sourceName} ${Math.round(distanceInfo.confidence * 100)}%)`
+        : '';
       ctx.fillText(`${label} ${sceneZone.label} ${Math.round(prediction.score * 100)}% | ${distanceText}${sourceMark}`, x + 6, Math.max(22, y - 8));
     }
 
-    function drawScenePartition(ctx, width, height) {
-      const { groundBoundaryY, headChestBoundaryY } = getScenePartition(width, height);
+    function drawScenePartition(ctx, width, height, pose = null) {
+      const { groundBoundaryY, headChestBoundaryY } = getScenePartition(width, height, pose);
       ctx.save();
       ctx.setLineDash([12, 8]);
       ctx.lineWidth = 2;
@@ -1383,25 +1825,21 @@
       ctx.restore();
     }
     // 明確定義「絕對不貼地」的半空懸掛物，防止框太大跨入地面區時誤用地面公式
-    const AIRBORNE_CLASSES = new Set([
-      'hanging_branc',
-      'protruding_signboard',
-      'balcony_cage'
-    ]);
-
     function getClassRealHeight(className) {
       const learned = Number(learnedHeights[className]);
       if (learned > 0) return learned;
       return CUSTOM_MODEL_HEIGHTS[className] || KNOWN_HEIGHT_METERS[className];
     }
 
-    function groundPlaneDistanceMeters(bottomY, frameWidth, frameHeight) {
+    function groundPlaneDistanceMeters(bottomY, frameWidth, frameHeight, pose = null) {
       if (cameraHeightMeters <= 0 || !frameWidth || !frameHeight) return null;
       // 防呆：框底貼近畫面最下緣，代表接地點已被切出畫面，不能用地面公式
       if (bottomY >= frameHeight - 6) return null;
 
       const verticalFocal = getVerticalFocalLengthPixels(frameWidth, frameHeight);
-      const pitchRadians = devicePitchDeg * Math.PI / 180;
+      const pitchDeg = pose?.pitchDeg ?? devicePitchDeg;
+      const hasOrientation = pose?.orientationAvailable ?? orientationAvailable;
+      const pitchRadians = pitchDeg * Math.PI / 180;
       const angleBelowAxis = Math.atan((bottomY - frameHeight / 2) / verticalFocal);
 
       // ★ 關鍵修正：devicePitchDeg 往下傾時為「負數」，
@@ -1414,13 +1852,15 @@
       const distance = cameraHeightMeters / Math.tan(depressionAngle);
       if (!Number.isFinite(distance) || distance <= 0.2 || distance > 25) return null;
       // 沒有陀螺儀數據時 pitch 假設為 0，遠處距離對傾斜誤差太敏感，交給高度公式
-      if (!orientationAvailable && distance > 8) return null;
+      if (!hasOrientation && distance > 8) return null;
       return distance;
     }
 
-    function learnClassHeight(prediction, frameWidth, frameHeight, groundDistance, requireOrientation = true) {
+    function learnClassHeight(prediction, frameWidth, frameHeight, groundDistance, pose = null, requireOrientation = true) {
       // 地面公式來源需要陀螺儀；深度來源不需要。距離適中（1m ~ 8m）且高信心度才學習
-      if ((requireOrientation && !orientationAvailable) || prediction.score < 0.65 || groundDistance < 1.0 || groundDistance > 8.0) return;
+      const hasOrientation = pose?.orientationAvailable ?? orientationAvailable;
+      const pitchDeg = pose?.pitchDeg ?? devicePitchDeg;
+      if ((requireOrientation && !hasOrientation) || prediction.score < 0.65 || groundDistance < 1.0 || groundDistance > 8.0) return;
       const [x, y, width, height] = prediction.bbox;
       // 確保物體上下左右都沒有被畫面邊緣切掉（完整入鏡才學習）
       if (x <= 6 || y <= 6 || x + width >= frameWidth - 6 || y + height >= frameHeight - 6) return;
@@ -1429,7 +1869,7 @@
       if (!defaultHeight) return;
 
       const focalLengthPixels = getFocalLengthPixels(frameWidth);
-      const pitchCompensation = Math.max(0.15, Math.cos(devicePitchDeg * Math.PI / 180));
+      const pitchCompensation = Math.max(0.15, Math.cos(pitchDeg * Math.PI / 180));
       const measuredHeight = (height * groundDistance) / (focalLengthPixels * pitchCompensation);
 
       if (measuredHeight < defaultHeight * 0.5 || measuredHeight > defaultHeight * 1.6) return;
@@ -1442,62 +1882,322 @@
       }
     }
 
-    function estimateDistanceInfo(prediction, frameWidth, frameHeight) {
+    function estimateDistanceInfo(prediction, frameWidth, frameHeight, frame = null, previousTrack = null) {
+      const pose = frame?.pose || null;
       const [, y, , height] = prediction.bbox;
       const bottomY = y + height;
-      const sceneZone = getSceneZone(prediction, frameWidth, frameHeight);
-
-      // 先算傳統高度公式距離當作保底
+      const sceneZone = getSceneZone(prediction, frameWidth, frameHeight, pose);
       const isCalibratedTarget = (window.activeCalibratedClass && prediction.class === window.activeCalibratedClass);
       const realHeight = isCalibratedTarget
         ? Number(knownHeightInput.value)
         : getClassRealHeight(prediction.class);
       const focalLengthPixels = getFocalLengthPixels(frameWidth);
-      const pitchRadians = devicePitchDeg * Math.PI / 180;
+      const pitchRadians = (pose?.pitchDeg ?? devicePitchDeg) * Math.PI / 180;
       const pitchCompensation = Math.max(0.15, Math.cos(pitchRadians));
       const heightDistance = (realHeight && height && frameWidth)
         ? (realHeight * focalLengthPixels * pitchCompensation) / height
         : Infinity;
+      const candidates = [];
+      const depthSample = frame ? getDepthSampleForBox(prediction, frame) : null;
+      const depthDistance = depthDistanceForBox(prediction, frame);
 
-      // 只要不是半空懸掛物，且位於地面區，就優先使用地面幾何公式
       if (!AIRBORNE_CLASSES.has(prediction.class) && sceneZone.name === 'ground') {
-        const groundDistance = groundPlaneDistanceMeters(bottomY, frameWidth, frameHeight);
+        const planeDistance = groundPlaneDistanceForBox(prediction, frame);
+        if (planeDistance) candidates.push(planeDistance);
+      }
+
+      if (depthDistance !== null && depthSample) {
+        candidates.push({
+          distance: depthDistance,
+          source: 'depth',
+          confidence: Math.max(0, Math.min(1, depthSample.confidence))
+        });
+      }
+
+      if (!AIRBORNE_CLASSES.has(prediction.class) && sceneZone.name === 'ground') {
+        const groundDistance = groundPlaneDistanceMeters(bottomY, frameWidth, frameHeight, pose);
         if (groundDistance !== null) {
-          learnClassHeight(prediction, frameWidth, frameHeight, groundDistance, true);
-          return { distance: groundDistance, source: 'ground' };
+          const hasOrientation = pose?.orientationAvailable ?? orientationAvailable;
+          const planeUnavailableForFrame = depthScaleFactor > 0
+            && frame?.frameId === latestDepthFrameId
+            && !latestDepthGroundPlane;
+          candidates.push({
+            distance: groundDistance,
+            source: 'ground',
+            confidence: planeUnavailableForFrame ? 0.18 : hasOrientation ? 0.32 : 0.24
+          });
         }
       }
 
-      // 深度輔助（有深度圖與比例校準時）：半空區權重 0.7、過渡區 0.5，與高度公式融合
-      const depthDistance = depthDistanceForBox(prediction, frameWidth, frameHeight);
-      if (depthDistance !== null) {
-        const depthWeight = sceneZone.name === 'headChest' ? 0.7 : 0.5;
-        const fused = Number.isFinite(heightDistance)
-          ? depthWeight * depthDistance + (1 - depthWeight) * heightDistance
-          : depthDistance;
-        learnClassHeight(prediction, frameWidth, frameHeight, depthDistance, false);
-        return { distance: fused, source: 'depth' };
+      if (depthDisabled && !candidates.some(candidate => candidate.source === 'ground')) {
+        return { distance: null, source: 'uncertain', confidence: 0 };
       }
 
-      return { distance: heightDistance, source: 'height' };
+      const depthEvaluatedThisFrame = frame
+        && latestDepthFrameId === frame.frameId
+        && latestDepthTime === frame.capturedAt;
+      if (THIN_DEPTH_CLASSES.has(prediction.class)
+        && depthEvaluatedThisFrame
+        && (!depthSample
+          || depthSample.confidence < 0.35
+          || depthSample.backgroundDominated
+          || depthSample.foregroundSpread > 0.5)) {
+        return { distance: null, source: 'uncertain', confidence: 0 };
+      }
+
+      if (THIN_DEPTH_CLASSES.has(prediction.class)
+        && previousTrack?.distanceSource === 'uncertain'
+        && frame
+        && frame.capturedAt <= previousTrack.distanceUncertainUntil) {
+        return { distance: null, source: 'uncertain', confidence: 0 };
+      }
+
+      if (Number.isFinite(heightDistance) && heightDistance > 0) {
+        candidates.push({ distance: heightDistance, source: 'height', confidence: 0.22 });
+      }
+
+      candidates.sort((first, second) => second.confidence - first.confidence);
+      const selected = candidates[0];
+      if (!selected) {
+        return { distance: null, source: 'uncertain', confidence: 0 };
+      }
+
+      if (selected.source === 'depth' || selected.source === 'ground') {
+        learnClassHeight(prediction, frameWidth, frameHeight, selected.distance, pose, selected.source === 'ground');
+      }
+      return selected;
+    }
+
+    function groundPlaneDistanceForBox(prediction, frame) {
+      const plane = latestDepthGroundPlane;
+      if (!frame || !plane || frame.frameId !== latestDepthFrameId
+        || frame.frameId !== latestDepthGroundPlane.frameId
+        || frame.capturedAt !== latestDepthTime || plane.confidence < 0.3) return null;
+      const [x, y, width, height] = prediction.bbox;
+      const centerX = x + width / 2;
+      const bottomY = y + height;
+      if (bottomY >= frame.height - 6) return null;
+      const focalX = getFocalLengthPixels(frame.width);
+      const focalY = getVerticalFocalLengthPixels(frame.width, frame.height);
+      const ray = {
+        x: (centerX - frame.width / 2) / focalX,
+        y: (bottomY - frame.height / 2) / focalY,
+        z: 1
+      };
+      const denominator = plane.normal.x * ray.x + plane.normal.y * ray.y + plane.normal.z;
+      if (Math.abs(denominator) < 1e-5) return null;
+      const scale = -plane.offset / denominator;
+      if (!Number.isFinite(scale) || scale <= 0) return null;
+      const distance = scale * Math.hypot(ray.x, ray.y, ray.z);
+      if (!Number.isFinite(distance) || distance < 0.2 || distance > 25) return null;
+      return {
+        distance,
+        source: 'ground',
+        confidence: Math.max(0, Math.min(1, plane.confidence))
+      };
     }
 
     function estimateDistanceMeters(prediction, frameWidth, frameHeight) {
       return estimateDistanceInfo(prediction, frameWidth, frameHeight).distance;
     }
 
-    function smoothDistance(key, distance) {
-      if (!Number.isFinite(distance)) return distance;
-      let history = distanceHistory.get(key);
-      if (!history) {
-        history = [];
-        distanceHistory.set(key, history);
-      }
-      history.push(distance);
-      while (history.length > DISTANCE_HISTORY_SIZE) history.shift();
-      const sorted = [...history].sort((a, b) => a - b);
-      return sorted[Math.floor(sorted.length / 2)];
+    function gravityDirectionFromPose(pitchDeg, rollDeg) {
+      const pitch = -pitchDeg * Math.PI / 180;
+      const roll = rollDeg * Math.PI / 180;
+      const direction = {
+        x: Math.sin(roll) * Math.cos(pitch),
+        y: Math.cos(roll) * Math.cos(pitch),
+        z: Math.sin(pitch)
+      };
+      const magnitude = Math.hypot(direction.x, direction.y, direction.z) || 1;
+      return {
+        x: direction.x / magnitude,
+        y: direction.y / magnitude,
+        z: direction.z / magnitude
+      };
     }
+
+    function adjustDepthSampleConfidence(sample, prediction, predictions, frame) {
+      const [x, y, width, height] = prediction.bbox;
+      const area = Math.max(1, width * height);
+      let overlap = 0;
+      for (const other of predictions) {
+        if (other === prediction) continue;
+        const [otherX, otherY, otherWidth, otherHeight] = other.bbox;
+        const intersection = Math.max(0, Math.min(x + width, otherX + otherWidth) - Math.max(x, otherX))
+          * Math.max(0, Math.min(y + height, otherY + otherHeight) - Math.max(y, otherY));
+        overlap = Math.max(overlap, intersection / area);
+      }
+      const edgeMargin = Math.min(x, y, frame.width - x - width, frame.height - y - height)
+        / Math.max(1, Math.min(frame.width, frame.height));
+      const cropPenalty = edgeMargin < 0.015 ? 0.45 : edgeMargin < 0.04 ? 0.72 : 1;
+      const occlusionPenalty = Math.max(0.35, 1 - Math.min(1, overlap) * 0.65);
+      const motionPenalty = Math.max(0.4,
+        1 - Math.min(0.35, movementRate * 3)
+        - Math.min(0.25, angularSpeedDegPerSec / 240));
+      return {
+        ...sample,
+        confidence: Math.max(0, Math.min(1,
+          sample.confidence * cropPenalty * occlusionPenalty * motionPenalty
+        )),
+        occlusion: overlap,
+        motionPenalty,
+        cropPenalty
+      };
+    }
+
+    function updateGroundPlaneEstimate(plane, frame) {
+      if (!plane) {
+        latestGroundSlopeDeg = null;
+        renderPoseStatus();
+        return null;
+      }
+      const normalMagnitude = Math.hypot(plane.normal.x, plane.normal.y, plane.normal.z);
+      if (!Number.isFinite(normalMagnitude) || normalMagnitude <= 0) return null;
+      const normal = {
+        x: plane.normal.x / normalMagnitude,
+        y: plane.normal.y / normalMagnitude,
+        z: plane.normal.z / normalMagnitude
+      };
+      let gravityAlignment = null;
+      if (frame.pose.orientationAvailable && plane.confidence >= 0.6) {
+        const gravity = frame.pose.gravityDirection
+          || gravityDirectionFromPose(frame.pose.pitchDeg, frame.pose.rollDeg);
+        gravityAlignment = Math.max(-1, Math.min(1,
+          Math.abs(normal.x * gravity.x + normal.y * gravity.y + normal.z * gravity.z)
+        ));
+        latestGroundSlopeDeg = Math.acos(gravityAlignment) * 180 / Math.PI;
+      } else {
+        latestGroundSlopeDeg = null;
+      }
+      renderPoseStatus();
+
+      const measuredHeight = gravityAlignment > 0
+        ? Math.abs(plane.offset) / gravityAlignment
+        : NaN;
+      const stableForHeight = plane.confidence >= 0.78
+        && frame.pose.orientationAvailable
+        && Number.isFinite(latestGroundSlopeDeg)
+        && latestGroundSlopeDeg <= 20
+        && frame.pose.angularSpeedDegPerSec < 25
+        && movementRate < 0.12
+        && measuredHeight >= 0.45 && measuredHeight <= 3.2;
+      const now = frame.capturedAt;
+      if (stableForHeight && now - lastGroundHeightUpdateAt >= 500) {
+        const difference = measuredHeight - cameraHeightMeters;
+        if (Math.abs(difference) <= 0.8) {
+          const previousHeight = cameraHeightMeters;
+          cameraHeightMeters += difference * 0.02;
+          if (Math.abs(cameraHeightMeters - previousHeight) >= 0.01) {
+            cameraHeightInput.value = cameraHeightMeters.toFixed(2);
+          }
+          const storedHeight = Number(localStorage.getItem('cameraHeightMeters')) || previousHeight;
+          if (Math.abs(cameraHeightMeters - storedHeight) >= 0.03) {
+            localStorage.setItem('cameraHeightMeters', String(cameraHeightMeters));
+          }
+          lastGroundHeightUpdateAt = now;
+        }
+      }
+      return {
+        ...plane,
+        normal,
+        slopeDeg: latestGroundSlopeDeg,
+        cameraHeightMeters: stableForHeight ? measuredHeight : null
+      };
+    }
+
+    function smoothDistance(previous, measurement, capturedAt, frameId) {
+      const confidence = Number.isFinite(measurement?.confidence) ? measurement.confidence : 0;
+      const hasMeasurement = Number.isFinite(measurement?.distance) && measurement.distance > 0;
+      let base = previous ? { ...previous } : null;
+      if (base && base.lastFrameId === frameId) {
+        if (confidence <= base.lastMeasurementConfidence) return previous;
+        base = base.priorState ? { ...base.priorState, priorState: undefined } : null;
+      }
+      if (!base && !hasMeasurement) return null;
+
+      const priorState = base ? { ...base, priorState: undefined } : null;
+      if (base) {
+        const elapsed = Math.max(0, Math.min(1.5, (capturedAt - base.time) / 1000));
+        if (elapsed > 0) {
+          const q = 1.2;
+          const p00 = base.p00 + elapsed * (2 * base.p01 + elapsed * base.p11)
+            + q * elapsed * elapsed * elapsed / 3;
+          const p01 = base.p01 + elapsed * base.p11 + q * elapsed * elapsed / 2;
+          base = {
+            ...base,
+            distance: base.distance + base.velocity * elapsed,
+            p00,
+            p01,
+            p11: base.p11 + q * elapsed
+          };
+        }
+      } else {
+        const variance = Math.pow(0.04 + (1 - confidence) * 1.25, 2);
+        base = {
+          distance: measurement.distance,
+          velocity: 0,
+          p00: variance,
+          p01: 0,
+          p11: 2.5
+        };
+      }
+
+      if (hasMeasurement) {
+        const variance = Math.pow(0.04 + (1 - confidence) * 1.25, 2);
+        const innovationVariance = base.p00 + variance;
+        const gainDistance = base.p00 / innovationVariance;
+        const gainVelocity = base.p01 / innovationVariance;
+        const residual = measurement.distance - base.distance;
+        const p01 = base.p01;
+        base.distance += gainDistance * residual;
+        base.velocity += gainVelocity * residual;
+        base.p00 = Math.max(1e-5, (1 - gainDistance) * base.p00);
+        base.p01 = (1 - gainDistance) * p01;
+        base.p11 = Math.max(1e-5, base.p11 - gainVelocity * p01);
+      }
+      return {
+        ...base,
+        time: capturedAt,
+        lastFrameId: frameId,
+        lastMeasurementConfidence: hasMeasurement ? confidence : (base.lastMeasurementConfidence || 0),
+        confidence: hasMeasurement ? confidence : Math.max(0, (base.confidence || 0) * 0.92),
+        source: hasMeasurement ? measurement.source : (measurement?.source || base.source),
+        priorState
+      };
+    }
+
+    function captureFrame() {
+      const width = video.videoWidth;
+      const height = video.videoHeight;
+      if (!width || !height) return null;
+      if (frameCanvas.width !== width || frameCanvas.height !== height) {
+        frameCanvas.width = width;
+        frameCanvas.height = height;
+      }
+      const capturedAt = performance.now();
+      frameContext.drawImage(video, 0, 0, width, height);
+      const frame = {
+        canvas: frameCanvas,
+        frameId: ++frameSequence,
+        capturedAt,
+        width,
+        height,
+        pose: {
+          pitchDeg: devicePitchDeg,
+          rollDeg: rollAvailable ? deviceRollDeg : 0,
+          rollAvailable,
+          orientationAvailable,
+          angularSpeedDegPerSec,
+          gravityDirection: gravityDirectionFromPose(devicePitchDeg, rollAvailable ? deviceRollDeg : 0),
+          gyroBias: { ...gyroBias },
+          capturedAt
+        }
+      };
+      updateMovementRate(frame.canvas);
+      return frame;
+    }
+
     function updateMovementRate(source) {
       motionContext.drawImage(source, 0, 0, motionCanvas.width, motionCanvas.height);
       const currentData = motionContext.getImageData(0, 0, motionCanvas.width, motionCanvas.height).data;
@@ -1531,21 +2231,33 @@
       const reason = inferenceDelay > targetDelay
         ? '推論負載'
         : batteryLimited ? '低電量' : lowMovement ? '低移動率' : '正常';
-      fpsValue.textContent = `${measuredDetectionFps > 0 ? measuredDetectionFps.toFixed(1) : '--'} FPS（${reason}）`;
+      updateUiText(fpsValue, `${measuredDetectionFps > 0 ? measuredDetectionFps.toFixed(1) : '--'} FPS（${reason}）`);
     }
 
-    function getCantoneseWarning(prediction, videoWidth) {
-      const [x, , width] = prediction.bbox;
-      const center = x + width / 2;
-      const label = CUSTOM_LABELS[prediction.class] || '障礙物';
+    function getCantoneseWarning(prediction, videoWidth, assessedPredictions = [prediction]) {
+      const hasLeftThreat = assessedPredictions.some(candidate => {
+        const [candidateX] = candidate.bbox;
+        return candidateX < videoWidth * 0.38;
+      });
+      const hasRightThreat = assessedPredictions.some(candidate => {
+        const [candidateX, , candidateWidth] = candidate.bbox;
+        return candidateX + candidateWidth > videoWidth * 0.62;
+      });
 
-      if (center < videoWidth * 0.38) {
-        return [`前左方有${label}，請向右轉`, '前左方有障礙物，請向右轉'];
+      if (hasLeftThreat && hasRightThreat) {
+        const bothSidesWarning = '前方左右兩側都有障礙物，請小心';
+        return [bothSidesWarning, bothSidesWarning];
       }
-      if (center > videoWidth * 0.62) {
-        return [`前右方有${label}，請向左轉`, '前右方有障礙物，請向左轉'];
+      if (hasLeftThreat) {
+        const leftWarning = '前左方有障礙物，請小心';
+        return [leftWarning, leftWarning];
       }
-      return [`前面有${label}，請放慢步伐`, '前面可能有阻擋，請放慢步伐'];
+      if (hasRightThreat) {
+        const rightWarning = '前右方有障礙物，請小心';
+        return [rightWarning, rightWarning];
+      }
+      const forwardWarning = '前方有障礙物，請小心';
+      return [forwardWarning, forwardWarning];
     }
 
     function normalizeCustomPrediction(values, shape, width, height, inputSize) {
@@ -1572,7 +2284,7 @@
         const top = Math.max(0, Math.min(height, y1 * scaleY));
         const right = Math.max(left, Math.min(width, x2 * scaleX));
         const bottom = Math.max(top, Math.min(height, y2 * scaleY));
-        const className = Object.keys(CUSTOM_LABELS)[classIndex];
+        const className = modelManifest?.classNames[classIndex];
         if (className && right > left && bottom > top) {
           predictions.push({
             class: className,
@@ -1584,34 +2296,297 @@
       return predictions;
     }
 
-    function applyClassWiseNms(predictions) {
-      const keptPredictions = [];
-      const classNames = [...new Set(predictions.map(prediction => prediction.class))];
-      for (const className of classNames) {
-        const remaining = predictions
-          .filter(prediction => prediction.class === className)
-          .sort((a, b) => b.score - a.score);
-        while (remaining.length) {
-          const current = remaining.shift();
-          keptPredictions.push(current);
-          const [x, y, width, height] = current.bbox;
-          const currentArea = width * height;
-          for (let index = remaining.length - 1; index >= 0; index--) {
-            const [otherX, otherY, otherWidth, otherHeight] = remaining[index].bbox;
-            const intersectionWidth = Math.max(0, Math.min(x + width, otherX + otherWidth) - Math.max(x, otherX));
-            const intersectionHeight = Math.max(0, Math.min(y + height, otherY + otherHeight) - Math.max(y, otherY));
-            const intersection = intersectionWidth * intersectionHeight;
-            const union = currentArea + otherWidth * otherHeight - intersection;
-            if (union > 0 && intersection / union > 0.45) remaining.splice(index, 1);
-          }
-        }
-      }
-      return keptPredictions.sort((a, b) => b.score - a.score);
+    function terminateVisionWorker() {
+      const workers = [visionWorker, depthVisionWorker].filter(Boolean);
+      visionWorker = null;
+      depthVisionWorker = null;
+      visionBackendReady = false;
+      visionMode = null;
+      workers.forEach(worker => {
+        worker.terminate();
+        rejectVisionWorkerRequests(worker, new Error('Vision Worker was terminated'));
+      });
+      depthSession = null;
+      depthAvailable = false;
+      depthBusy = false;
+      latestDepthDisparities = new Map();
+      latestDepthGroundPlane = null;
+      latestDepthTime = 0;
+      latestDepthFrameId = null;
     }
 
-    function createOnnxModelAdapter(session, provider = 'wasm') {
-      const inputName = session.inputNames[0];
-      const outputName = session.outputNames[0];
+    function terminateDepthVisionWorker() {
+      const worker = depthVisionWorker;
+      depthVisionWorker = null;
+      if (!worker) return;
+      worker.terminate();
+      rejectVisionWorkerRequests(worker, new Error('Depth Worker was terminated'));
+    }
+
+    function rejectVisionWorkerRequests(worker, error) {
+      for (const [requestId, request] of pendingVisionRequests) {
+        if (request.worker !== worker) continue;
+        clearTimeout(request.timeoutId);
+        request.reject(error);
+        pendingVisionRequests.delete(requestId);
+      }
+    }
+
+    function handleVisionWorkerMessage(worker, message) {
+      if ((worker !== visionWorker && worker !== depthVisionWorker) || message.sessionId !== activeSession) return;
+      if (message.type === 'fatal') {
+        if (worker === depthVisionWorker) {
+          disableDepthVisionWorker(message.error || 'GPU 工作階段失效');
+        } else {
+          void switchDetectionBackendToWasm(message.error || 'GPU 工作階段失效');
+        }
+        return;
+      }
+      const request = pendingVisionRequests.get(message.requestId);
+      if (!request || request.worker !== worker) return;
+      clearTimeout(request.timeoutId);
+      pendingVisionRequests.delete(message.requestId);
+      if (message.error) {
+        const error = new Error(message.error);
+        error.fatal = Boolean(message.fatal);
+        request.reject(error);
+        if (error.fatal && worker === visionWorker) {
+          void switchDetectionBackendToWasm(message.error);
+        }
+      } else {
+        request.resolve(message);
+      }
+    }
+
+    function disableDepthVisionWorker(reason) {
+      terminateDepthVisionWorker();
+      depthAvailable = false;
+      depthSession = null;
+      depthLoading = false;
+      depthDisabled = true;
+      depthDisabledReason = 'gpu';
+      latestDepthDisparities = new Map();
+      latestDepthGroundPlane = null;
+      latestDepthTime = 0;
+      latestDepthFrameId = null;
+      addLog(`深度支路失效，保留 YOLO 偵測並改用幾何測距：${reason}`);
+    }
+
+    function requestVisionWorker(
+      type,
+      payload = {},
+      sessionId = activeSession,
+      timeoutMs = 10000,
+      transfer = [],
+      worker = visionWorker
+    ) {
+      if (!worker || (worker !== visionWorker && worker !== depthVisionWorker) || sessionId !== activeSession) {
+        return Promise.reject(new Error('Vision Worker is not available for this session'));
+      }
+      const requestId = ++visionRequestSequence;
+      return new Promise((resolve, reject) => {
+        const timeoutId = window.setTimeout(() => {
+          pendingVisionRequests.delete(requestId);
+          reject(new Error(`Vision Worker ${type} request timed out`));
+        }, timeoutMs);
+        pendingVisionRequests.set(requestId, { worker, resolve, reject, timeoutId });
+        try {
+          worker.postMessage({ type, requestId, sessionId, ...payload }, transfer);
+        } catch (error) {
+          clearTimeout(timeoutId);
+          pendingVisionRequests.delete(requestId);
+          reject(error);
+        }
+      });
+    }
+
+    async function loadModelManifest() {
+      if (modelManifest) return modelManifest;
+      if (modelManifestPromise) return modelManifestPromise;
+      modelManifestPromise = (async () => {
+        const response = await fetch('./models/obstacle-yolo/model-manifest.json');
+        if (!response.ok) {
+          throw new Error(`模型設定載入失敗：HTTP ${response.status}`);
+        }
+        const manifest = await response.json();
+        if (manifest.releaseVersion !== APP_RELEASE_VERSION) {
+          throw new Error(`模型與頁面版本不一致（${manifest.releaseVersion || '未標版本'} / ${APP_RELEASE_VERSION}）`);
+        }
+        if (!Number.isInteger(manifest.inputSize) || manifest.inputSize <= 0
+          || !Array.isArray(manifest.classNames) || !manifest.classNames.length
+          || typeof manifest.modelUrl !== 'string' || !manifest.modelUrl
+          || !manifest.labels || !manifest.heights || !manifest.priorities
+          || !Array.isArray(manifest.thinDepthClasses)
+          || !manifest.preprocess || !['RGB', 'BGR'].includes(manifest.preprocess.colorOrder)
+          || !Number.isFinite(manifest.preprocess.scale)
+          || !Array.isArray(manifest.preprocess.mean) || manifest.preprocess.mean.length !== 3
+          || !Array.isArray(manifest.preprocess.std) || manifest.preprocess.std.length !== 3
+          || !manifest.preprocess.mean.every(Number.isFinite)
+          || !manifest.preprocess.std.every(value => Number.isFinite(value) && value !== 0)
+          || manifest.preprocess.resize !== 'stretch'
+          || !Number.isFinite(manifest.preprocess.confidenceThreshold)
+          || !Number.isFinite(manifest.preprocess.nmsIouThreshold)
+          || manifest.preprocess.confidenceThreshold < 0 || manifest.preprocess.confidenceThreshold > 1
+          || manifest.preprocess.nmsIouThreshold < 0 || manifest.preprocess.nmsIouThreshold > 1
+          || manifest.classNames.some(name => typeof name !== 'string' || !name)
+          || manifest.classNames.some(name => !Object.prototype.hasOwnProperty.call(manifest.labels, name)
+            || !Number.isFinite(manifest.heights[name]) || !Number.isFinite(manifest.priorities[name]))) {
+          throw new Error('模型設定格式無效');
+        }
+        if (manifest.thinDepthClasses.some(name => !manifest.classNames.includes(name))) {
+          throw new Error('模型設定中的薄物件類別未包含於 classNames');
+        }
+        modelManifest = manifest;
+        MODEL_INPUT_SIZE = manifest.inputSize;
+        CUSTOM_LABELS = manifest.labels;
+        CUSTOM_MODEL_HEIGHTS = manifest.heights;
+        CUSTOM_MODEL_PRIORITY = manifest.priorities;
+        CUSTOM_MODEL_CLASSES.clear();
+        manifest.classNames.forEach(name => CUSTOM_MODEL_CLASSES.add(name));
+        AIRBORNE_CLASSES.clear();
+        (manifest.airborneClasses || []).forEach(name => AIRBORNE_CLASSES.add(name));
+        THIN_DEPTH_CLASSES.clear();
+        (manifest.thinDepthClasses || []).forEach(name => THIN_DEPTH_CLASSES.add(name));
+        return manifest;
+      })();
+      try {
+        return await modelManifestPromise;
+      } catch (error) {
+        modelManifestPromise = null;
+        throw error;
+      }
+    }
+
+    async function createVisionWorker(mode, sessionId, loadYolo, isDepthWorker = false) {
+      const manifest = await loadModelManifest();
+      const previousWorker = isDepthWorker ? depthVisionWorker : visionWorker;
+      if (previousWorker) {
+        previousWorker.terminate();
+        rejectVisionWorkerRequests(previousWorker, new Error('Vision Worker was replaced'));
+      }
+      const worker = new Worker(new URL('./vision-worker.js', window.location.href));
+      if (isDepthWorker) {
+        depthVisionWorker = worker;
+      } else {
+        visionWorker = worker;
+        visionMode = mode;
+        visionBackendReady = false;
+      }
+      worker.onmessage = event => handleVisionWorkerMessage(worker, event.data);
+      worker.onerror = event => {
+        event.preventDefault();
+        if ((worker !== visionWorker && worker !== depthVisionWorker) || sessionId !== activeSession) return;
+        const error = new Error(event.message || 'Vision Worker 發生錯誤');
+        rejectVisionWorkerRequests(worker, error);
+        if (isDepthWorker) {
+          disableDepthVisionWorker(error.message);
+        } else if (visionBackendReady) {
+          void switchDetectionBackendToWasm(error.message);
+        }
+      };
+      const ready = await requestVisionWorker(
+        'init',
+        {
+          mode,
+          loadYolo,
+          modelUrl: manifest.modelUrl,
+          inputSize: manifest.inputSize,
+          classNames: manifest.classNames,
+          preprocess: manifest.preprocess,
+          thinDepthClasses: manifest.thinDepthClasses
+        },
+        sessionId,
+        MODEL_LOAD_TIMEOUT_MS,
+        [],
+        worker
+      );
+      if ((worker !== visionWorker && worker !== depthVisionWorker) || sessionId !== activeSession) {
+        throw new Error('Vision Worker initialization was superseded');
+      }
+      if (!isDepthWorker) visionBackendReady = true;
+      return ready.provider;
+    }
+
+    async function switchDetectionBackendToWasm(reason, context = null) {
+      if (!started || (context && context.sessionId !== activeSession)) return null;
+      if (backendSwitchInProgress) return null;
+      backendSwitchInProgress = true;
+      wasmFallbackLocked = true;
+      backendSwitchBtn.hidden = false;
+      backendSwitchBtn.disabled = true;
+      setRisk(
+        '切換偵測模式',
+        visionMode === 'wasm' ? 'WASM Worker 偵測失效，正在重啟' : 'GPU 偵測失效，正在切換至 WASM'
+      );
+      addLog(`偵測模式切換至 WASM：${reason}`);
+      announcePrompt(
+        'engineSwitching',
+        speechLanguage === 'en-US'
+          ? 'Switching the detection engine.'
+          : speechLanguage === 'zh-CN' ? '正在切换检测引擎。' : '正在切換偵測引擎。',
+        true
+      );
+
+      const sessionId = ++activeSession;
+      modelLoadGeneration++;
+      modelRecoveryGeneration++;
+      modelPromise = null;
+      modelLoadWork = null;
+      if (selectedModelMode === 'yolo') detectionModel = null;
+      modelRecoveryDisabled = false;
+      visionAcceptResults = false;
+      depthDisabled = false;
+      depthDisabledReason = '';
+      depthLoadGeneration++;
+      depthLoading = false;
+      depthLoadPromise = null;
+      obstacleActive = false;
+      lastDetectedObject = '';
+      trackedObstacles.clear();
+      latestDepthDisparities = new Map();
+      latestDepthGroundPlane = null;
+      latestDepthTime = 0;
+      latestDepthFrameId = null;
+      latestDepthBrightness = 0;
+      depthLastRunTime = -Infinity;
+      localCropLastRunTime = -Infinity;
+      lastEstimatedDistance = null;
+      detectValue.textContent = '無';
+      updateUiText(distanceValue, '--', true);
+      lastAlert.textContent = '切換偵測模式中';
+      warningText.textContent = '切換偵測模式中';
+      overlay.getContext('2d').clearRect(0, 0, overlay.width, overlay.height);
+      terminateVisionWorker();
+      if (context) {
+        context.sessionId = sessionId;
+        context.loadGeneration = modelLoadGeneration;
+        context.recoveryGeneration = modelRecoveryGeneration;
+      }
+
+      try {
+        const provider = await createVisionWorker('wasm', sessionId, selectedModelMode === 'yolo');
+        if (sessionId !== activeSession || !started) return null;
+        if (selectedModelMode === 'yolo') {
+          detectionModel = createOnnxModelAdapter(provider);
+          activeModelName = '專屬 YOLO 320 ONNX 模型（WASM）';
+        }
+        backendSwitchInProgress = false;
+        lastDetectionActivity = Date.now();
+        scheduleDetection(sessionId);
+        return detectionModel;
+      } catch (error) {
+        backendSwitchInProgress = false;
+        console.error('WASM Worker initialization failed.', error);
+        if (sessionId === activeSession && started) {
+          backendSwitchBtn.disabled = false;
+          backendSwitchBtn.textContent = '切換偵測模式';
+          setDetectionFailure('WASM 偵測初始化失敗，請按「切換偵測模式」重試');
+        }
+        return null;
+      }
+    }
+
+    function createOnnxModelAdapter(provider = 'wasm') {
       const inputSize = MODEL_INPUT_SIZE;
       const inputCanvas = document.createElement('canvas');
       inputCanvas.width = inputSize;
@@ -1620,82 +2595,98 @@
 
       return {
         provider,
-        async detect(source) {
-          const width = source.videoWidth || source.width;
-          const height = source.videoHeight || source.height;
-          inputContext.drawImage(source, 0, 0, inputSize, inputSize);
+        async detect(frameSnapshot) {
+          const { width, height } = frameSnapshot;
+          inputContext.drawImage(frameSnapshot.canvas, 0, 0, inputSize, inputSize);
           const pixels = inputContext.getImageData(0, 0, inputSize, inputSize).data;
-          const inputData = new Float32Array(3 * inputSize * inputSize);
-          for (let pixel = 0; pixel < inputSize * inputSize; pixel++) {
-            inputData[pixel] = pixels[pixel * 4] / 255;
-            inputData[inputSize * inputSize + pixel] = pixels[pixel * 4 + 1] / 255;
-            inputData[2 * inputSize * inputSize + pixel] = pixels[pixel * 4 + 2] / 255;
-          }
-
-          const input = new ort.Tensor('float32', inputData, [1, 3, inputSize, inputSize]);
-          const output = (await session.run({ [inputName]: input }))[outputName];
-          const [, channels, count] = output.dims;
-          const predictions = [];
-          for (let index = 0; index < count; index++) {
-            const centerX = output.data[index];
-            const centerY = output.data[count + index];
-            const boxWidth = output.data[2 * count + index];
-            const boxHeight = output.data[3 * count + index];
-            let score = 0;
-            let classIndex = -1;
-            for (let channel = 4; channel < channels; channel++) {
-              const classScore = output.data[channel * count + index];
-              if (classScore > score) {
-                score = classScore;
-                classIndex = channel - 4;
-              }
-            }
-            if (score < 0.01 || classIndex < 0) continue;
-            const left = Math.max(0, (centerX - boxWidth / 2) * width / inputSize);
-            const top = Math.max(0, (centerY - boxHeight / 2) * height / inputSize);
-            const right = Math.min(width, (centerX + boxWidth / 2) * width / inputSize);
-            const bottom = Math.min(height, (centerY + boxHeight / 2) * height / inputSize);
-            const className = Object.keys(CUSTOM_LABELS)[classIndex];
-            if (className && right > left && bottom > top) {
-              predictions.push({ class: className, score, bbox: [left, top, right - left, bottom - top] });
-            }
-          }
-          return applyClassWiseNms(predictions.filter(prediction => prediction.score >= 0.35));
+          const result = await requestVisionWorker(
+            'detect',
+            {
+              pixels: pixels.buffer,
+              width: inputSize,
+              height: inputSize,
+              frameWidth: width,
+              frameHeight: height,
+              frameId: frameSnapshot.frameId,
+              capturedAt: frameSnapshot.capturedAt,
+              pose: frameSnapshot.pose,
+              region: frameSnapshot.region || null
+            },
+            activeSession,
+            10000,
+            [pixels.buffer]
+          );
+          return result;
         }
       };
     }
 
-    // ── Depth Anything 深度模型 ──
-    async function loadDepthModel(forceWasm = false) {
-      if (depthDisabled || depthSession || depthWasmFallbackStarted) return;
-      const loadGeneration = ++depthLoadGeneration;
-      if (forceWasm) depthWasmFallbackStarted = true;
-      const runtimeRoot = new URL('./vendor/onnxruntime/', window.location.href).href;
-      ort.env.wasm.wasmPaths = runtimeRoot;
-      try {
-        try {
-          if (forceWasm) throw new Error('WebGPU disabled after slow depth inference');
-          depthSession = await ort.InferenceSession.create(DEPTH_MODEL_URL, { executionProviders: ['webgpu'] });
-          depthProvider = 'webgpu';
-        } catch (webgpuError) {
-          console.warn('Depth model WebGPU unavailable, falling back to WASM.', webgpuError);
-          depthSession = await ort.InferenceSession.create(DEPTH_MODEL_URL, { executionProviders: ['wasm'] });
-          depthProvider = 'wasm';
-        }
-        if (loadGeneration !== depthLoadGeneration) return;
-        depthWasmFallbackStarted = false;
-        addLog(`深度模型已載入（${depthProvider.toUpperCase()}），輔助測距啟用`);
-      } catch (error) {
-        console.error('Depth model unavailable.', error);
-        if (loadGeneration === depthLoadGeneration) {
-          depthWasmFallbackStarted = false;
-          depthDisabled = true;
-          depthDisabledReason = 'load';
-        }
-        if (loadGeneration === depthLoadGeneration) {
-          addLog('深度模型載入失敗，使用原本測距公式');
-        }
+    async function detectFrame(model, frame) {
+      const result = model.provider
+        ? await model.detect(frame)
+        : await model.detect(frame.canvas);
+      if (Array.isArray(result)) {
+        return {
+          predictions: result,
+          frameId: frame.frameId,
+          capturedAt: frame.capturedAt,
+          width: frame.width,
+          height: frame.height,
+          pose: frame.pose
+        };
       }
+      if (result.frameId !== frame.frameId || result.capturedAt !== frame.capturedAt
+        || result.width !== frame.width || result.height !== frame.height
+        || result.pose?.pitchDeg !== frame.pose.pitchDeg
+        || result.pose?.rollDeg !== frame.pose.rollDeg
+        || result.pose?.rollAvailable !== frame.pose.rollAvailable
+        || result.pose?.capturedAt !== frame.pose.capturedAt
+        || result.pose?.angularSpeedDegPerSec !== frame.pose.angularSpeedDegPerSec
+        || result.pose?.orientationAvailable !== frame.pose.orientationAvailable) {
+        throw new Error(`Detection result metadata mismatch for frame ${frame.frameId}`);
+      }
+      return result;
+    }
+
+    // ── Depth Anything 深度模型 ──
+    function loadDepthModel() {
+      if (depthDisabled) return Promise.resolve(false);
+      if (depthAvailable) return Promise.resolve(true);
+      if (depthLoadPromise) return depthLoadPromise;
+      depthLoading = true;
+      const loadGeneration = ++depthLoadGeneration;
+      const loadWork = (async () => {
+        try {
+          if (!visionBackendReady) throw new Error('Vision Worker 未就緒');
+          const sessionId = activeSession;
+          if (!depthVisionWorker) {
+            await createVisionWorker(visionMode, sessionId, false, true);
+          }
+          await requestVisionWorker('init-depth', {}, sessionId, MODEL_LOAD_TIMEOUT_MS, [], depthVisionWorker);
+          if (loadGeneration !== depthLoadGeneration || sessionId !== activeSession) return false;
+          depthSession = true;
+          depthAvailable = true;
+          depthProvider = visionMode;
+          addLog(`深度模型已載入（${depthProvider.toUpperCase()}），輔助測距啟用`);
+          return true;
+        } catch (error) {
+          console.error('Depth model unavailable.', error);
+          if (loadGeneration === depthLoadGeneration) {
+            terminateDepthVisionWorker();
+            depthDisabled = true;
+            depthDisabledReason = 'load';
+            addLog('深度模型載入失敗，使用原本測距公式');
+          }
+          return false;
+        } finally {
+          if (loadGeneration === depthLoadGeneration) {
+            depthLoading = false;
+            if (depthLoadPromise === loadWork) depthLoadPromise = null;
+          }
+        }
+      })();
+      depthLoadPromise = loadWork;
+      return loadWork;
     }
 
     function getDepthInputSize(frameWidth, frameHeight) {
@@ -1705,70 +2696,260 @@
       return { width, height };
     }
 
-    // 最新幀優先、絕不排隊：忙碌時直接跳過，讓延遲保持有界
-    async function runDepthInference() {
-      if (depthBusy || !depthSession || !video.videoWidth || !video.videoHeight) return;
+    async function runDepthInference(frame, predictions = []) {
+      if (depthBusy || !depthAvailable || !frame) return null;
       depthBusy = true;
+      const sessionId = activeSession;
       try {
-        const { width, height } = getDepthInputSize(video.videoWidth, video.videoHeight);
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        ctx.drawImage(video, 0, 0, width, height);
-        const pixels = ctx.getImageData(0, 0, width, height).data;
-        let brightnessSum = 0;
-        const input = new Float32Array(3 * width * height);
-        for (let p = 0; p < width * height; p++) {
-          const r = pixels[p * 4];
-          const g = pixels[p * 4 + 1];
-          const b = pixels[p * 4 + 2];
-          brightnessSum += (r + g + b) / 3;
-          input[p] = (r / 255 - DEPTH_MEAN[0]) / DEPTH_STD[0];
-          input[width * height + p] = (g / 255 - DEPTH_MEAN[1]) / DEPTH_STD[1];
-          input[2 * width * height + p] = (b / 255 - DEPTH_MEAN[2]) / DEPTH_STD[2];
+        const { width, height } = getDepthInputSize(frame.width, frame.height);
+        if (depthCanvas.width !== width || depthCanvas.height !== height) {
+          depthCanvas.width = width;
+          depthCanvas.height = height;
         }
-        const started = performance.now();
-        const inferenceSession = depthSession;
-        const inferenceProvider = depthProvider;
-        const output = await inferenceSession.run({
-          pixel_values: new ort.Tensor('float32', input, [1, 3, height, width])
+        depthContext.drawImage(frame.canvas, 0, 0, width, height);
+        const pixels = depthContext.getImageData(0, 0, width, height).data;
+        const inferenceStart = performance.now();
+        const output = await requestVisionWorker(
+          'depth',
+          {
+            pixels: pixels.buffer,
+            width,
+            height,
+            frameId: frame.frameId,
+            capturedAt: frame.capturedAt,
+            frameWidth: frame.width,
+            frameHeight: frame.height,
+            pose: frame.pose,
+            depthScaleFactor,
+            boxes: predictions.map(prediction => ({
+              bbox: prediction.bbox,
+              className: prediction.class
+            })),
+            groundBoundaryY: getScenePartition(frame.width, frame.height, frame.pose).groundBoundaryY,
+            focalLengthX: getFocalLengthPixels(frame.width),
+            focalLengthY: getVerticalFocalLengthPixels(frame.width, frame.height)
+          },
+          sessionId,
+          MODEL_LOAD_TIMEOUT_MS,
+          [pixels.buffer],
+          depthVisionWorker
+        );
+        if (sessionId !== activeSession || !started) return null;
+        if (output.frameId !== frame.frameId || output.capturedAt !== frame.capturedAt
+          || output.frameWidth !== frame.width || output.frameHeight !== frame.height
+          || output.pose?.pitchDeg !== frame.pose.pitchDeg
+          || output.pose?.rollDeg !== frame.pose.rollDeg
+          || output.pose?.rollAvailable !== frame.pose.rollAvailable
+          || output.pose?.capturedAt !== frame.pose.capturedAt
+          || output.pose?.angularSpeedDegPerSec !== frame.pose.angularSpeedDegPerSec
+          || output.pose?.orientationAvailable !== frame.pose.orientationAvailable) {
+          throw new Error(`Depth result metadata mismatch for frame ${frame.frameId}`);
+        }
+        depthInferenceMs = performance.now() - inferenceStart;
+        latestDepthDisparities = new Map();
+        const motionPenalty = Math.max(0.4,
+          1 - Math.min(0.35, movementRate * 3)
+          - Math.min(0.25, angularSpeedDegPerSec / 240));
+        latestDepthGroundPlane = output.groundPlane
+          ? {
+              ...updateGroundPlaneEstimate({
+                ...output.groundPlane,
+                confidence: output.groundPlane.confidence * motionPenalty
+              }, frame),
+              frameId: output.frameId
+            }
+          : null;
+        if (!output.groundPlane) {
+          latestGroundSlopeDeg = null;
+          renderPoseStatus();
+        }
+        output.depthSamples.forEach(sample => {
+          const prediction = predictions[sample.index];
+          if (prediction && Number.isFinite(sample.disparity)) {
+            latestDepthDisparities.set(
+              prediction,
+              adjustDepthSampleConfidence(sample, prediction, predictions, frame)
+            );
+          }
         });
-        depthInferenceMs = performance.now() - started;
-        latestDepthRaw = output.predicted_depth.data;
-        depthInputWidth = width;
-        depthInputHeight = height;
-        latestDepthTime = Date.now();
-        latestDepthBrightness = brightnessSum / (width * height);
-        if (inferenceProvider === 'webgpu' && depthInferenceMs > DEPTH_SLOW_MS) {
-          depthSession = null;
-          latestDepthRaw = null;
-          latestDepthTime = 0;
-          depthLoadGeneration++;
-          depthWasmFallbackStarted = false;
-          addLog(`WebGPU 深度推論超過 ${DEPTH_SLOW_MS}ms，切換至 WASM`);
-          void loadDepthModel(true);
-        } else if (inferenceProvider === 'wasm' && depthInferenceMs > DEPTH_SLOW_MS) {
-          depthDisabled = true;
-          depthDisabledReason = 'slow';
-          depthSession = null;
-          latestDepthRaw = null;
-          addLog(`WASM 深度推論太慢（${Math.round(depthInferenceMs)}ms），已停用深度輔助`);
-        }
+        latestDepthTime = output.capturedAt;
+        latestDepthFrameId = output.frameId;
+        latestDepthBrightness = output.brightness;
+        return output;
       } catch (error) {
+        if (sessionId !== activeSession || !started) return null;
         console.warn('Depth inference failed.', error);
+        terminateDepthVisionWorker();
         depthInferenceMs = 2000;
+        depthDisabled = true;
+        depthDisabledReason = 'inference';
+        depthAvailable = false;
+        depthSession = null;
+        latestDepthDisparities = new Map();
+        latestDepthGroundPlane = null;
+        latestDepthFrameId = null;
+        addLog('深度支路失效，保留 YOLO 偵測並改用幾何測距');
+        return null;
       } finally {
-        depthBusy = false;
+        if (sessionId === activeSession) depthBusy = false;
       }
     }
 
-    function maybeRunDepthInference() {
-      if (depthDisabled || !depthSession || depthBusy) return;
-      const interval = Math.max(600, Math.min(2000, depthInferenceMs * 3));
-      if (Date.now() - depthLastRunTime < interval) return;
-      depthLastRunTime = Date.now();
-      void runDepthInference();
+    async function maybeRunDepthInference(predictions, frame) {
+      if (depthDisabled || depthBusy) return null;
+      const needsGroundPlane = depthScaleFactor > 0 && predictions.some(prediction =>
+        (CUSTOM_MODEL_CLASSES.has(prediction.class) || COCO_THREAT_CLASSES.has(prediction.class))
+        && getSceneZone(prediction, frame.width, frame.height, frame.pose).name === 'ground');
+      const needsDepth = needsGroundPlane || predictions.some(prediction =>
+        CUSTOM_MODEL_CLASSES.has(prediction.class) || COCO_THREAT_CLASSES.has(prediction.class));
+      if (!needsDepth) return null;
+      if (!depthAvailable) {
+        if (!depthLoading) void loadDepthModel();
+        return null;
+      }
+      const maxYoloLatencyForDepth = visionMode === 'wasm' ? 600 : 180;
+      if (lastInferenceMs >= maxYoloLatencyForDepth) return null;
+      const minimumDepthInterval = visionMode === 'wasm' ? 3000 : 600;
+      const interval = Math.max(minimumDepthInterval, Math.min(8000, depthInferenceMs * 3));
+      if (frame.capturedAt - depthLastRunTime < interval) return null;
+      depthLastRunTime = frame.capturedAt;
+      detecting = true;
+      try {
+        return await runDepthInference(frame, predictions);
+      } finally {
+        detecting = false;
+      }
+    }
+
+    function boxIntersectionOverUnion(first, second) {
+      const [x1, y1, width1, height1] = first.bbox;
+      const [x2, y2, width2, height2] = second.bbox;
+      const intersectionWidth = Math.max(0, Math.min(x1 + width1, x2 + width2) - Math.max(x1, x2));
+      const intersectionHeight = Math.max(0, Math.min(y1 + height1, y2 + height2) - Math.max(y1, y2));
+      const intersection = intersectionWidth * intersectionHeight;
+      const union = width1 * height1 + width2 * height2 - intersection;
+      return union > 0 ? intersection / union : 0;
+    }
+
+    function applyClassWiseNms(predictions) {
+      const threshold = modelManifest?.preprocess?.nmsIouThreshold ?? 0.45;
+      const kept = [];
+      for (const className of new Set(predictions.map(item => item.class))) {
+        const remaining = predictions
+          .filter(item => item.class === className)
+          .sort((a, b) => b.score - a.score);
+        while (remaining.length) {
+          const current = remaining.shift();
+          kept.push(current);
+          for (let index = remaining.length - 1; index >= 0; index--) {
+            if (boxIntersectionOverUnion(current, remaining[index]) > threshold) {
+              remaining.splice(index, 1);
+            }
+          }
+        }
+      }
+      return kept.sort((a, b) => b.score - a.score);
+    }
+
+    async function maybeRunLocalCropDetection(frame) {
+      if (selectedModelMode !== 'yolo' || !detectionModel?.provider || depthBusy) return null;
+      const maxYoloLatency = visionMode === 'wasm' ? 600 : 180;
+      if (lastInferenceMs >= maxYoloLatency) return null;
+      const maxCombinedLatency = visionMode === 'wasm' ? 900 : 400;
+      const estimatedCropMs = Math.max(localCropInferenceMs, visionMode === 'wasm' ? 250 : 100);
+      if (lastInferenceMs + estimatedCropMs >= maxCombinedLatency) return null;
+      const minimumInterval = visionMode === 'wasm' ? 5000 : 1200;
+      if (frame.capturedAt - localCropLastRunTime < minimumInterval) return null;
+
+      const { headChestBoundaryY } = getScenePartition(frame.width, frame.height, frame.pose);
+      const cropWidth = Math.min(frame.width, Math.max(1, Math.floor(frame.width * 0.5)));
+      const inputSize = MODEL_INPUT_SIZE;
+      const cropHeight = Math.min(frame.height, inputSize - 1, Math.max(
+        Math.ceil(headChestBoundaryY),
+        Math.min(frame.height, 180)
+      ));
+      if (cropWidth < 1 || cropHeight < 1) return null;
+      const cropX = Math.floor((frame.width - cropWidth) / 2);
+      const cropY = 0;
+      if (localCropCanvas.width !== inputSize || localCropCanvas.height !== inputSize) {
+        localCropCanvas.width = inputSize;
+        localCropCanvas.height = inputSize;
+      }
+      const scale = Math.min(inputSize / cropWidth, inputSize / cropHeight);
+      const scaledWidth = cropWidth * scale;
+      const scaledHeight = cropHeight * scale;
+      const offsetX = (inputSize - scaledWidth) / 2;
+      const offsetY = (inputSize - scaledHeight) / 2;
+      const region = {
+        cropX,
+        cropY,
+        cropWidth,
+        cropHeight,
+        scale,
+        offsetX,
+        offsetY,
+        inputSize
+      };
+      localCropContext.fillStyle = '#000';
+      localCropContext.fillRect(0, 0, inputSize, inputSize);
+      localCropContext.drawImage(
+        frame.canvas,
+        cropX, cropY, cropWidth, cropHeight,
+        offsetX, offsetY, scaledWidth, scaledHeight
+      );
+      localCropLastRunTime = frame.capturedAt;
+      const cropFrame = {
+        canvas: localCropCanvas,
+        frameId: frame.frameId,
+        capturedAt: frame.capturedAt,
+        width: inputSize,
+        height: inputSize,
+        pose: frame.pose,
+        inferenceTimeoutMs: visionMode === 'wasm' ? 1400 : 900,
+        region
+      };
+      const inferenceStartedAt = performance.now();
+      let cropTimeoutId = null;
+      let cropCompleted = false;
+      detecting = true;
+      try {
+        const cropPromise = detectFrame(detectionModel, cropFrame);
+        activeInferenceWork = cropPromise;
+        void cropPromise.then(() => {}, () => {}).then(() => {
+          if (activeInferenceWork === cropPromise) activeInferenceWork = null;
+        });
+        const timeoutMs = cropFrame.inferenceTimeoutMs;
+        const result = await Promise.race([
+          cropPromise,
+          new Promise((resolve, reject) => {
+            cropTimeoutId = setTimeout(() => reject(new Error('Local crop detection timed out')), timeoutMs);
+          })
+        ]);
+        cropCompleted = true;
+        return result.predictions.map(prediction => {
+          const [x, y, width, height] = prediction.bbox;
+          const left = Math.max(0, Math.min(frame.width,
+            region.cropX + (x - offsetX) / scale));
+          const top = Math.max(0, Math.min(cropHeight,
+            region.cropY + (y - offsetY) / scale));
+          const right = Math.max(left, Math.min(frame.width,
+            region.cropX + (x + width - offsetX) / scale));
+          const bottom = Math.max(top, Math.min(cropHeight,
+            region.cropY + (y + height - offsetY) / scale));
+          return {
+            ...prediction,
+            bbox: [left, top, right - left, bottom - top]
+          };
+        }).filter(prediction => prediction.bbox[2] > 0 && prediction.bbox[3] > 0);
+      } catch (error) {
+        console.warn('Local crop detection failed.', error);
+        addLog('頭胸區局部補掃失敗，主偵測仍會繼續');
+        return null;
+      } finally {
+        if (cropTimeoutId) clearTimeout(cropTimeoutId);
+        if (cropCompleted) localCropInferenceMs = performance.now() - inferenceStartedAt;
+        detecting = false;
+      }
     }
 
     async function waitForDepthIdle(timeoutMs = 3000) {
@@ -1779,34 +2960,24 @@
     }
 
     // 框內底部中央 1/3 區域的反深度中位數（值大 = 近）
-    function medianDisparityForBox(prediction, frameWidth, frameHeight) {
-      if (!latestDepthRaw || Date.now() - latestDepthTime > DEPTH_FRESH_MS) return null;
-      const [x, y, width, height] = prediction.bbox;
-      const sx = (x * depthInputWidth) / frameWidth;
-      const sy = (y * depthInputHeight) / frameHeight;
-      const sw = (width * depthInputWidth) / frameWidth;
-      const sh = (height * depthInputHeight) / frameHeight;
-      const x0 = Math.max(0, Math.floor(sx + sw / 3));
-      const x1 = Math.min(depthInputWidth, Math.ceil(sx + (2 * sw) / 3));
-      const y0 = Math.max(0, Math.floor(sy + (2 * sh) / 3));
-      const y1 = Math.min(depthInputHeight, Math.ceil(sy + sh));
-      if (x1 <= x0 || y1 <= y0) return null;
-      const values = [];
-      for (let yy = y0; yy < y1; yy++) {
-        for (let xx = x0; xx < x1; xx++) values.push(latestDepthRaw[yy * depthInputWidth + xx]);
-      }
-      values.sort((a, b) => a - b);
-      const median = values[Math.floor(values.length / 2)];
-      if (!Number.isFinite(median) || median <= 0) return null;
-      return median;
+    function getDepthSampleForBox(prediction, frame) {
+      if (!frame || frame.frameId !== latestDepthFrameId
+        || latestDepthTime !== frame.capturedAt
+        || performance.now() - latestDepthTime > DEPTH_FRESH_MS
+        || !latestDepthDisparities.has(prediction)) return null;
+      return latestDepthDisparities.get(prediction);
+    }
+
+    function medianDisparityForBox(prediction, frame) {
+      const sample = getDepthSampleForBox(prediction, frame);
+      return sample?.confidence > 0 ? sample.disparity : null;
     }
 
     // 深度距離（需先完成深度比例校準）
-    function depthDistanceForBox(prediction, frameWidth, frameHeight) {
+    function depthDistanceForBox(prediction, frame) {
       if (!depthScaleFactor || latestDepthBrightness < DEPTH_MIN_BRIGHTNESS) return null;
-      const disparity = medianDisparityForBox(prediction, frameWidth, frameHeight);
-      if (disparity === null) return null;
-      const distance = depthScaleFactor / disparity;
+      const sample = getDepthSampleForBox(prediction, frame);
+      const distance = sample?.confidence >= 0.35 && sample.distance !== null ? sample.distance : null;
       if (!Number.isFinite(distance) || distance < 0.15 || distance > 60) return null;
       return distance;
     }
@@ -1835,55 +3006,50 @@
     }
 
     async function loadDetectionModel(context = null) {
+      await loadModelManifest();
+      const sessionId = context?.sessionId ?? activeSession;
+      const requestedMode = !wasmFallbackLocked && navigator.gpu ? 'webgpu' : 'wasm';
+      if (requestedMode === 'wasm') wasmFallbackLocked = true;
+      if (!visionBackendReady) {
+        try {
+          await createVisionWorker(requestedMode, sessionId, selectedModelMode === 'yolo');
+        } catch (error) {
+          if (requestedMode === 'webgpu') {
+            await switchDetectionBackendToWasm(error.message, context);
+          } else {
+            terminateVisionWorker();
+            console.error('WASM model initialization failed.', error);
+            activeModelName = 'COCO-SSD 後備模型（YOLO 未可用）';
+            if (!modelPromise) loadCocoModel();
+            return modelPromise;
+          }
+        }
+      }
+      if (!visionBackendReady) {
+        activeModelName = 'COCO-SSD 後備模型（YOLO 未可用）';
+        if (!modelPromise) loadCocoModel();
+        return modelPromise;
+      }
+
       if (selectedModelMode === 'coco') {
         if (isCurrentModelLoad(context)) activeModelName = 'COCO-SSD 後備模型';
         if (!modelPromise) loadCocoModel();
         return modelPromise;
       }
-      // 重複使用已載入的 YOLO 模型（停止後再開始不用重新載入）
-      if (yoloModelCache) {
-        if (isCurrentModelLoad(context)) {
-          activeModelName = yoloModelCache.provider === 'webgpu'
-            ? '專屬 YOLO 320 ONNX 模型（WebGPU）'
-            : '專屬 YOLO 320 ONNX 模型（WASM）';
-          addLog('已重複使用快取的 YOLO 模型');
-        }
-        return yoloModelCache.adapter;
+      const provider = visionMode;
+      const adapter = createOnnxModelAdapter(provider);
+      if (isCurrentModelLoad(context)) {
+        activeModelName = provider === 'webgpu'
+          ? '專屬 YOLO 320 ONNX 模型（WebGPU）'
+          : '專屬 YOLO 320 ONNX 模型（WASM）';
       }
-      const loadGeneration = modelLoadGeneration;
-      try {
-        const runtimeRoot = new URL('./vendor/onnxruntime/', window.location.href).href;
-        ort.env.wasm.wasmPaths = runtimeRoot;
-        let session;
-        let yoloProvider = 'wasm';
-        try {
-          if (context?.forceWasm) throw new Error('WebGPU disabled for this recovery');
-          session = await ort.InferenceSession.create(CUSTOM_MODEL_URL, {
-            executionProviders: ['webgpu']
-          });
-          yoloProvider = 'webgpu';
-        } catch (webgpuError) {
-          console.warn('YOLO WebGPU unavailable, falling back to WASM.', webgpuError);
-          session = await ort.InferenceSession.create(CUSTOM_MODEL_URL, {
-            executionProviders: ['wasm']
-          });
-        }
-        const adapter = createOnnxModelAdapter(session, yoloProvider);
-        if (isCurrentModelLoad(context) && loadGeneration === modelLoadGeneration) {
-          activeModelName = yoloProvider === 'webgpu'
-            ? '專屬 YOLO 320 ONNX 模型（WebGPU）'
-            : '專屬 YOLO 320 ONNX 模型（WASM）';
-          yoloModelCache = { adapter, provider: yoloProvider };
-        }
-        return adapter;
-      } catch (error) {
-        console.error('YOLOv11 ONNX model unavailable.', error);
-        if (context?.forceWasm) throw error;
-        if (isCurrentModelLoad(context)) activeModelName = 'COCO-SSD 後備模型（YOLO 未可用）';
-        if (!modelPromise) loadCocoModel();
-        return modelPromise;
-      }
+      return adapter;
     }
+
+    backendSwitchBtn.addEventListener('click', () => {
+      if (!started || backendSwitchInProgress) return;
+      void switchDetectionBackendToWasm('使用者要求切換偵測模式');
+    });
 
     modelModeSelect.addEventListener('change', () => {
       selectedModelMode = modelModeSelect.value;
@@ -1895,17 +3061,21 @@
 
     function translateWarning(cantoneseText) {
       const translations = {
-        '前左方有障礙物，請向右轉': {
-          'zh-CN': '前左方有障碍物，请向右转',
-          'en-US': 'There is an obstacle ahead on the left. Please turn right.'
+        '前左方有障礙物，請小心': {
+          'zh-CN': '左前方有障碍物，请小心。',
+          'en-US': 'Obstacle ahead on the left. Please be careful.'
         },
-        '前右方有障礙物，請向左轉': {
-          'zh-CN': '前右方有障碍物，请向左转',
-          'en-US': 'There is an obstacle ahead on the right. Please turn left.'
+        '前右方有障礙物，請小心': {
+          'zh-CN': '右前方有障碍物，请小心。',
+          'en-US': 'Obstacle ahead on the right. Please be careful.'
         },
-        '前面可能有阻擋，請放慢步伐': {
-          'zh-CN': '前方可能有障碍，请放慢脚步',
-          'en-US': 'There may be an obstruction ahead. Please slow down.'
+        '前方左右兩側都有障礙物，請小心': {
+          'zh-CN': '前方左右两侧都有障碍物，请小心。',
+          'en-US': 'Obstacles ahead on both sides. Please be careful.'
+        },
+        '前方有障礙物，請小心': {
+          'zh-CN': '前方有障碍物，请小心。',
+          'en-US': 'Obstacle ahead. Please be careful.'
         }
       };
       return speechLanguage === 'yue-HK'
@@ -1924,9 +3094,7 @@
       if (calibrationInProgress) return;
       lastDetectionActivity = Date.now();
       const ctx = overlay.getContext('2d');
-      const width = video.videoWidth;
-      const height = video.videoHeight;
-      if (!width || !height || detecting) {
+      if (!video.videoWidth || !video.videoHeight || detecting || activeInferenceWork || depthBusy) {
         scheduleDetection(sessionId);
         return;
       }
@@ -1935,11 +3103,16 @@
         return;
       }
 
-      updateMovementRate(video);
-
-      overlay.width = width;
-      overlay.height = height;
-      if (previewEnabled) ctx.drawImage(video, 0, 0, width, height);
+      const frame = captureFrame();
+      if (!frame) {
+        scheduleDetection(sessionId);
+        return;
+      }
+      const { width, height } = frame;
+      if (previewEnabled && (overlay.width !== width || overlay.height !== height)) {
+        overlay.width = width;
+        overlay.height = height;
+      }
       detecting = true;
       const inferenceStart = performance.now();
       let predictions = [];
@@ -1948,41 +3121,39 @@
       let timeoutId = null;
       try {
         const inferenceModel = detectionModel;
-        const inferenceTimeoutMs = inferenceModel.provider === 'webgpu' ? 600 : 1800;
-        const detectPromise = inferenceModel.detect(video);
+        const inferenceTimeoutMs = inferenceModel.provider === 'webgpu'
+          ? visionAcceptResults ? 600 : 5000
+          : 1800;
+        const detectPromise = detectFrame(inferenceModel, frame);
         activeInferenceWork = detectPromise;
         void detectPromise.then(() => {}, () => {}).then(() => {
           if (activeInferenceWork === detectPromise) activeInferenceWork = null;
         });
-        predictions = await Promise.race([
+        const result = await Promise.race([
           detectPromise,
           new Promise((resolve) => {
             timeoutId = setTimeout(() => {
               inferenceTimedOut = true;
-              resolve([]);
+              resolve({ predictions: [] });
             }, inferenceTimeoutMs);
           })
         ]);
+        if (!inferenceTimedOut) predictions = result.predictions;
         if (inferenceTimedOut && sessionId === activeSession && started && detectionModel === inferenceModel) {
-          detectionModel = null;
-          modelPromise = null;
-          modelLoadGeneration++;
-          modelLoadWork = null;
-          yoloModelCache = null;
-          const wasWebGpu = inferenceModel.provider === 'webgpu';
-          modelRecoveryGeneration++;
-          modelRecoveryDisabled = false;
-          addLog(wasWebGpu
-            ? 'WebGPU 推理超過 600ms，切換至 WASM'
-            : 'AI 推理超時，準備重建模型工作環境');
-          setDetectionFailure('AI 推理超時');
           consecutiveTimeoutRecoveries++;
-          if (consecutiveTimeoutRecoveries >= MAX_CONSECUTIVE_TIMEOUT_RECOVERIES) {
+          if (inferenceModel.provider === 'wasm'
+            && consecutiveTimeoutRecoveries >= MAX_CONSECUTIVE_TIMEOUT_RECOVERIES) {
+            terminateVisionWorker();
+            detectionModel = null;
             modelRecoveryDisabled = true;
-            setDetectionFailure('AI 連續推論超時，請重新啟動偵測');
-            addLog('AI 連續推論超時，已停止自動重建，請停止後重新啟動');
+            backendSwitchBtn.hidden = false;
+            backendSwitchBtn.disabled = false;
+            setDetectionFailure('WASM 連續推論超時，請重新啟動偵測');
+            addLog('WASM 連續推論超時，已停止自動重建，請停止後重新啟動');
           } else {
-            void recoverDetectionModel(sessionId, modelRecoveryGeneration, detectPromise, wasWebGpu);
+            void switchDetectionBackendToWasm(
+              inferenceModel.provider === 'webgpu' ? 'WebGPU 首次推論逾時' : 'WASM 推論逾時'
+            );
           }
         }
       } catch (error) {
@@ -2001,12 +3172,30 @@
       }
       if (inferenceFailed) {
         consecutiveInferenceTimeouts++;
+        if (visionMode === 'wasm' && selectedModelMode === 'yolo') {
+          consecutiveTimeoutRecoveries++;
+          if (consecutiveTimeoutRecoveries >= MAX_CONSECUTIVE_TIMEOUT_RECOVERIES) {
+            terminateVisionWorker();
+            detectionModel = null;
+            modelRecoveryDisabled = true;
+            backendSwitchBtn.hidden = false;
+            backendSwitchBtn.disabled = false;
+            setDetectionFailure('WASM 連續推論失敗，請按「切換偵測模式」重試');
+            return;
+          }
+          void switchDetectionBackendToWasm('WASM 推論失敗');
+          return;
+        }
         setDetectionFailure('AI 推理失敗');
         scheduleDetection(sessionId);
         return;
       } else {
         consecutiveInferenceTimeouts = 0;
         consecutiveTimeoutRecoveries = 0;
+      }
+      if (!visionAcceptResults) {
+        visionAcceptResults = true;
+        backendSwitchBtn.hidden = true;
       }
       const completedAt = performance.now();
       if (lastDetectionCompletedAt > 0) {
@@ -2017,14 +3206,25 @@
       lastDetectionActivity = Date.now();
       if (previewEnabled) {
         ctx.clearRect(0, 0, width, height);
-        ctx.drawImage(video, 0, 0, width, height);
-        drawScenePartition(ctx, width, height);
+        drawScenePartition(ctx, width, height, frame.pose);
       }
 
-      const visible = predictions.filter(prediction => prediction.score >= 0.58);
-      const threats = visible.filter(prediction =>
+      let visible = predictions.filter(prediction => prediction.score >= 0.58);
+      let threats = visible.filter(prediction =>
         CUSTOM_MODEL_CLASSES.has(prediction.class) || COCO_THREAT_CLASSES.has(prediction.class));
       const trackByPrediction = new Map();
+      let assessedThreats = [];
+      const frameExperimentRecord = recordExperimentData({ objectName: '無' });
+      const riskRank = { emergency: 2, warning: 1, ambient: 0 };
+      const sortAssessedThreats = () => assessedThreats.sort((a, b) => {
+        const riskDifference = riskRank[b.track.threatLevel] - riskRank[a.track.threatLevel];
+        if (riskDifference) return riskDifference;
+        const aDistance = Number.isFinite(a.track.distance) ? a.track.distance : Infinity;
+        const bDistance = Number.isFinite(b.track.distance) ? b.track.distance : Infinity;
+        if (aDistance !== bDistance) return aDistance - bDistance;
+        return b.prediction.score * (CUSTOM_MODEL_PRIORITY[b.prediction.class] || 1)
+          - a.prediction.score * (CUSTOM_MODEL_PRIORITY[a.prediction.class] || 1);
+      });
 
       if (threats.length > 0) {
         obstacleActive = true;
@@ -2032,67 +3232,206 @@
         const now = Date.now();
         cleanTracks(now);
         // 先評估每個障礙物，再依風險、距離及辨識分數選出主要警報。
-        const riskRank = { emergency: 2, warning: 1, ambient: 0 };
-        const assessed = threats.map(prediction => ({
-          prediction, ...updateTrack(prediction, width, now)
+        assessedThreats = threats.map(prediction => ({
+          prediction, ...updateTrack(prediction, frame, now)
         }));
-        assessed.sort((a, b) => {
-          const riskDifference = riskRank[b.track.threatLevel] - riskRank[a.track.threatLevel];
-          if (riskDifference) return riskDifference;
-          const aDistance = Number.isFinite(a.track.distance) ? a.track.distance : Infinity;
-          const bDistance = Number.isFinite(b.track.distance) ? b.track.distance : Infinity;
-          if (aDistance !== bDistance) return aDistance - bDistance;
-          return b.prediction.score * (CUSTOM_MODEL_PRIORITY[b.prediction.class] || 1)
-            - a.prediction.score * (CUSTOM_MODEL_PRIORITY[a.prediction.class] || 1);
-        });
-        assessed.forEach(item => trackByPrediction.set(item.prediction, item.track));
-        const { prediction, track, previous } = assessed[0];
-        const [, displayWarning] = getCantoneseWarning(prediction, width);
-        const distance = track.distance;
+        sortAssessedThreats();
+        assessedThreats.forEach(item => trackByPrediction.set(item.prediction, item.track));
+        const { prediction, track, previous } = assessedThreats[0];
+        const [, displayWarning] = getCantoneseWarning(
+          prediction,
+          width,
+          assessedThreats.map(item => item.prediction)
+        );
+        const distance = getReliableThreatDistance(track);
+        const distanceUnknown = isThreatDistanceUncertain(track);
+        const alertConfidence = getThreatDisplayConfidence(track);
+        const confidenceNote = alertConfidence < 0.35
+          ? `（估算信心 ${Math.round(alertConfidence * 100)}%）`
+          : '';
         const highRisk = track.threatLevel === 'emergency';
         const midRisk = track.threatLevel === 'warning';
-        lastEstimatedDistance = Number.isFinite(distance) ? distance : null;
+        lastEstimatedDistance = distance;
         lastDetectedObject = CUSTOM_LABELS[prediction.class] || prediction.class;
-        recordExperimentData({
-          objectName: CUSTOM_LABELS[prediction.class] || prediction.class,
-          distance: Number.isFinite(distance) ? distance : '',
-          distanceRaw: Number.isFinite(track.rawDistance) ? track.rawDistance : '',
-          distanceSource: track.distanceSource || '',
-          areaExpansionRate: track.areaExpansionRate
-        });
-        distanceValue.textContent = Number.isFinite(distance) ? `${distance.toFixed(1)} m` : '--';
+        updateThreatExperimentRecord(frameExperimentRecord, prediction, track);
+        updateUiText(distanceValue, Number.isFinite(distance)
+          ? `${distance.toFixed(1)} m`
+          : distanceUnknown ? '不確定' : '--');
         const riskText = highRisk
-          ? (track.threatReason === 'distance'
-              ? `障礙物距離過近（${Number.isFinite(distance) ? distance.toFixed(1) : '--'} 米）`
-              : `面積膨脹率 ${(track.areaExpansionRate * 100).toFixed(0)}%/秒`)
+          ? getThreatDetailText(track)
           : midRisk
-            ? `前方 ${Number.isFinite(distance) ? distance.toFixed(1) : '--'} 米內有障礙物`
-            : '靜止或暫未構成碰撞威脅';
+            ? distanceUnknown ? '前方偵測到障礙物，距離不確定' : `前方 ${Number.isFinite(distance) ? distance.toFixed(1) : '--'} 米內有障礙物`
+            : distanceUnknown ? '已偵測到障礙物，但距離不確定' : '靜止或暫未構成碰撞威脅';
         setRisk(highRisk ? '高風險' : midRisk ? '中風險' : '低風險', riskText);
-        lastAlert.textContent = `${highRisk ? '高風險' : midRisk ? '中風險' : '低風險'}：${displayWarning}${Number.isFinite(distance) ? `（約 ${distance.toFixed(1)} 米）` : ''}`;
+        const alertDistance = distance;
+        lastAlert.textContent = `${highRisk ? '高風險' : midRisk ? '中風險' : '低風險'}：${displayWarning}${Number.isFinite(alertDistance) ? `（約 ${alertDistance.toFixed(1)} 米）${confidenceNote}` : distanceUnknown ? '（距離不確定）' : ''}`;
         handleAlert(track, previous, displayWarning);
       } else {
         lastEstimatedDistance = null;
         lastDetectedObject = '';
-        recordExperimentData({ objectName: '無' });
         if (obstacleActive) {
           obstacleActive = false;
           addLog('障礙物已消失');
         }
         detectValue.textContent = '無';
-        distanceValue.textContent = '--';
+        updateUiText(distanceValue, '--');
         setRisk('安全', '目前路徑較安全');
         lastAlert.textContent = '安全：未偵測到障礙物';
         cleanTracks(Date.now());
       }
 
-      if (previewEnabled) {
-        visible.forEach(prediction => drawDetection(ctx, prediction, trackByPrediction.get(prediction) || null));
+      const depthResult = await maybeRunDepthInference(visible, frame);
+      if (depthResult && latestDepthFrameId === frame.frameId) {
+        for (const item of assessedThreats) {
+          const { prediction, track } = item;
+          const distanceInfo = estimateDistanceInfo(prediction, width, height, frame);
+          if (distanceInfo.source === 'uncertain') {
+            item.levelBeforeDepth = track.threatLevel;
+            markTrackDistanceUncertain(track, frame.capturedAt);
+            updateTrackThreat(track, width);
+            continue;
+          }
+          if (!Number.isFinite(distanceInfo.distance)
+            || distanceInfo.confidence <= track.distanceConfidence) continue;
+          item.levelBeforeDepth = track.threatLevel;
+          track.distanceFilter = smoothDistance(
+            track.distanceFilter,
+            distanceInfo,
+            frame.capturedAt,
+            frame.frameId
+          );
+          track.distance = track.distanceFilter?.distance ?? null;
+          track.distanceVelocity = track.distanceFilter?.velocity ?? 0;
+          track.distanceConfidence = track.distanceFilter?.confidence ?? 0;
+          track.rawDistance = distanceInfo.distance;
+          track.rawDistanceConfidence = distanceInfo.confidence;
+          track.distanceSource = track.distanceFilter?.source || distanceInfo.source;
+          updateTrackThreat(track, width);
+        }
+        sortAssessedThreats();
+        const primary = assessedThreats[0];
+        if (primary) {
+          const { prediction, track } = primary;
+          const [, displayWarning] = getCantoneseWarning(
+            prediction,
+            width,
+            assessedThreats.map(item => item.prediction)
+          );
+          const levelLabel = track.threatLevel === 'emergency'
+            ? '高風險'
+            : track.threatLevel === 'warning' ? '中風險' : '低風險';
+          const distance = getReliableThreatDistance(track);
+          const distanceUnknown = isThreatDistanceUncertain(track);
+          const alertConfidence = getThreatDisplayConfidence(track);
+          const confidenceNote = alertConfidence < 0.35
+            ? `（估算信心 ${Math.round(alertConfidence * 100)}%）`
+            : '';
+          const riskText = track.threatLevel === 'emergency'
+            ? getThreatDetailText(track)
+            : track.threatLevel === 'warning'
+              ? distanceUnknown
+                ? '前方偵測到障礙物，距離不確定'
+                : `前方 ${distance.toFixed(1)} 米內有障礙物`
+              : distanceUnknown ? '已偵測到障礙物，但距離不確定' : '靜止或暫未構成碰撞威脅';
+          lastEstimatedDistance = distance;
+          lastDetectedObject = CUSTOM_LABELS[prediction.class] || prediction.class;
+          updateUiText(distanceValue, Number.isFinite(distance)
+            ? `${distance.toFixed(1)} m`
+            : distanceUnknown ? '不確定' : '--');
+          setRisk(levelLabel, riskText);
+          const alertDistance = distance;
+          updateThreatExperimentRecord(frameExperimentRecord, prediction, track);
+          lastAlert.textContent = `${levelLabel}：${displayWarning}${Number.isFinite(alertDistance) ? `（約 ${alertDistance.toFixed(1)} 米）${confidenceNote}` : distanceUnknown ? '（距離不確定）' : ''}`;
+          const previousLevel = primary.levelBeforeDepth;
+          if (previousLevel && riskRank[track.threatLevel] > riskRank[previousLevel]) {
+            handleAlert(track, { threatLevel: previousLevel }, displayWarning);
+          }
+          if (previewEnabled) {
+            ctx.clearRect(0, 0, width, height);
+            drawScenePartition(ctx, width, height, frame.pose);
+            visible.forEach(item =>
+              drawDetection(ctx, item, trackByPrediction.get(item) || null, frame));
+          }
+        }
       }
 
-      maybeRunDepthInference();
+      const depthUsedFrame = depthLastRunTime === frame.capturedAt;
+      if (!depthUsedFrame) {
+        const cropPredictions = await maybeRunLocalCropDetection(frame);
+        if (sessionId !== activeSession || !started) return;
+        if (cropPredictions?.length) {
+          const cropPredictionSet = new Set(cropPredictions);
+          const mergedPredictions = applyClassWiseNms([...predictions, ...cropPredictions]);
+          const winningCropPredictions = mergedPredictions.filter(prediction =>
+            cropPredictionSet.has(prediction)
+            && prediction.score >= 0.58
+            && (CUSTOM_MODEL_CLASSES.has(prediction.class) || COCO_THREAT_CLASSES.has(prediction.class)));
+          predictions = mergedPredictions;
+          visible = predictions.filter(prediction => prediction.score >= 0.58);
+          const supplementalAssessments = [];
+          for (const prediction of winningCropPredictions) {
+            const existingAssessment = assessedThreats.find(item =>
+              item.prediction.class === prediction.class
+              && boxIntersectionOverUnion(item.prediction, prediction) > 0.15);
+            if (existingAssessment) {
+              trackByPrediction.set(prediction, existingAssessment.track);
+              continue;
+            }
+            const assessment = updateTrack(prediction, frame, Date.now());
+            const item = { prediction, ...assessment };
+            assessedThreats.push(item);
+            supplementalAssessments.push(item);
+            trackByPrediction.set(prediction, item.track);
+          }
+          if (supplementalAssessments.length) {
+            obstacleActive = true;
+            detectValue.textContent = '有';
+            sortAssessedThreats();
+            const primary = assessedThreats[0];
+            const { prediction, track } = primary;
+            updateThreatExperimentRecord(frameExperimentRecord, prediction, track);
+            const [, displayWarning] = getCantoneseWarning(
+              prediction,
+              width,
+              assessedThreats.map(item => item.prediction)
+            );
+            const distance = getReliableThreatDistance(track);
+            const distanceUnknown = isThreatDistanceUncertain(track);
+            const highRisk = track.threatLevel === 'emergency';
+            const midRisk = track.threatLevel === 'warning';
+            const confidence = getThreatDisplayConfidence(track);
+            const confidenceNote = confidence < 0.35
+              ? `（估算信心 ${Math.round(confidence * 100)}%）`
+              : '';
+            const levelLabel = highRisk ? '高風險' : midRisk ? '中風險' : '低風險';
+            const riskText = highRisk
+              ? getThreatDetailText(track)
+              : midRisk
+                ? distanceUnknown ? '前方偵測到障礙物，距離不確定' : `前方 ${distance.toFixed(1)} 米內有障礙物`
+                : distanceUnknown ? '已偵測到障礙物，但距離不確定' : '靜止或暫未構成碰撞威脅';
+            const alertDistance = distance;
+            lastEstimatedDistance = distance;
+            lastDetectedObject = CUSTOM_LABELS[prediction.class] || prediction.class;
+            updateUiText(distanceValue, Number.isFinite(distance)
+              ? `${distance.toFixed(1)} m`
+              : distanceUnknown ? '不確定' : '--');
+            setRisk(levelLabel, riskText);
+            lastAlert.textContent = `${levelLabel}：${displayWarning}${Number.isFinite(alertDistance) ? `（約 ${alertDistance.toFixed(1)} 米）${confidenceNote}` : distanceUnknown ? '（距離不確定）' : ''}`;
+            if (supplementalAssessments.includes(primary)) {
+              handleAlert(track, primary.previous, displayWarning);
+            }
+          }
+        }
+      }
 
-      scheduleDetection(sessionId);
+      if (previewEnabled) {
+        ctx.clearRect(0, 0, width, height);
+        drawScenePartition(ctx, width, height, frame.pose);
+        visible.forEach(prediction =>
+          drawDetection(ctx, prediction, trackByPrediction.get(prediction) || null, frame));
+      }
+
+      scheduleDetection(sessionId, frame.capturedAt);
     }
 
     function setDetectionFailure(reason) {
@@ -2100,68 +3439,10 @@
       lastEstimatedDistance = null;
       lastDetectedObject = '辨識失敗';
       detectValue.textContent = '無法判斷';
-      distanceValue.textContent = '--';
+      updateUiText(distanceValue, '--', true);
       setRisk('辨識失效', reason);
       lastAlert.textContent = `辨識失效：${reason}`;
       recordExperimentData({ objectName: '辨識失敗', distanceSource: reason });
-    }
-
-    async function recoverDetectionModel(sessionId, recoveryGeneration, staleInference = null, forceWasm = false) {
-      let recoveryWork = null;
-      try {
-        if (staleInference) void staleInference.catch(() => {});
-        if (sessionId !== activeSession || !started || recoveryGeneration !== modelRecoveryGeneration
-          || modelRecoveryInProgress || modelRecoveryDisabled) return;
-        modelRecoveryInProgress = true;
-        modelRecoveryAttempts++;
-        modelLoadGeneration++;
-        modelPromise = null;
-        modelLoadWork = null;
-        recoveryWork = {
-          sessionId,
-          recoveryGeneration,
-          loadGeneration: modelLoadGeneration,
-          forceWasm
-        };
-        const recoveryLoadPromise = loadDetectionModel(recoveryWork);
-        const recoveredModel = await Promise.race([
-          recoveryLoadPromise,
-          new Promise((resolve, reject) => {
-            window.setTimeout(() => reject(new Error('AI 模型恢復載入逾時')), MODEL_LOAD_TIMEOUT_MS);
-          })
-        ]);
-        if (!recoveredModel) throw new Error('AI model recovery returned no model');
-        if (sessionId === activeSession && started && recoveryGeneration === modelRecoveryGeneration) {
-          detectionModel = recoveredModel;
-          modelRecoveryAttempts = 0;
-          addLog('AI 模型工作環境已重建，恢復偵測');
-          lastDetectionActivity = Date.now();
-          scheduleDetection(sessionId);
-        }
-      } catch (error) {
-        console.error('AI model recovery failed.', error);
-        if (recoveryWork && recoveryWork.sessionId === activeSession
-          && recoveryWork.recoveryGeneration === modelRecoveryGeneration) {
-          modelLoadGeneration++;
-        }
-        if (modelLoadWork && modelLoadWork.generation === recoveryWork?.loadGeneration) {
-          modelPromise = null;
-          modelLoadWork = null;
-        }
-        if (sessionId !== activeSession || !started || recoveryGeneration !== modelRecoveryGeneration) return;
-        if (modelRecoveryAttempts < MAX_MODEL_RECOVERY_ATTEMPTS) {
-          setDetectionFailure(`AI 模型恢復失敗，重試 ${modelRecoveryAttempts}/${MAX_MODEL_RECOVERY_ATTEMPTS}`);
-          window.setTimeout(() => {
-            void recoverDetectionModel(sessionId, recoveryGeneration, null, forceWasm);
-          }, 500);
-        } else {
-          modelRecoveryDisabled = true;
-          setDetectionFailure('AI 模型恢復失敗，請重新啟動偵測');
-          addLog('AI 模型多次恢復失敗，請停止後重新啟動');
-        }
-      } finally {
-        modelRecoveryInProgress = false;
-      }
     }
 
     async function startCamera() {
@@ -2169,12 +3450,31 @@
       prepareVideoForIOS();
       warmMobileAudio();
       started = true;
-      const sessionId = ++activeSession;
+      const currentCameraGeneration = ++cameraGeneration;
+      let sessionId = ++activeSession;
       modelLoadGeneration++;
       modelRecoveryGeneration++;
-      modelRecoveryAttempts = 0;
       modelRecoveryDisabled = false;
       consecutiveTimeoutRecoveries = 0;
+      wasmFallbackLocked = false;
+      visionAcceptResults = false;
+      backendSwitchInProgress = false;
+      depthLoadGeneration++;
+      depthLoading = false;
+      depthLoadPromise = null;
+      depthDisabled = false;
+      depthDisabledReason = '';
+      latestDepthDisparities = new Map();
+      latestDepthGroundPlane = null;
+      latestDepthTime = 0;
+      latestDepthFrameId = null;
+      depthLastRunTime = -Infinity;
+      localCropLastRunTime = -Infinity;
+      displayedRiskRank = 0;
+      backendSwitchBtn.hidden = true;
+      backendSwitchBtn.disabled = false;
+      backendSwitchBtn.textContent = '切換偵測模式';
+      terminateVisionWorker();
       ensureAudioContext();
 
       try {
@@ -2219,19 +3519,22 @@
         playStartupTone();
         speak(translateStartup());
         setRisk('安全', '正在載入 AI 模型');
+        const loadContext = {
+          sessionId,
+          recoveryGeneration: modelRecoveryGeneration,
+          loadGeneration: modelLoadGeneration
+        };
         const loadedModel = await Promise.race([
-          loadDetectionModel({
-            sessionId,
-            recoveryGeneration: modelRecoveryGeneration,
-            loadGeneration: modelLoadGeneration
-          }),
-          new Promise((resolve, reject) => setTimeout(() => reject(new Error('AI 模型載入逾時')), 20000))
+          loadDetectionModel(loadContext),
+          new Promise((resolve, reject) => setTimeout(() => reject(new Error('AI 模型載入逾時')), 45000))
         ]);
+        if (started && currentCameraGeneration === cameraGeneration) sessionId = activeSession;
         if (sessionId !== activeSession || !started) return;
         detectionModel = loadedModel;
         addLog(`${activeModelName}已載入`);
-        void loadDepthModel();
-        setRisk('安全', `${activeModelName}已就緒，正在掃描前方`);
+        if (backendSwitchBtn.hidden) {
+          setRisk('安全', `${activeModelName}已就緒，正在掃描前方`);
+        }
         if (navigator.getBattery) {
           navigator.getBattery().then(battery => { window.currentBattery = battery; });
         }
@@ -2243,8 +3546,8 @@
         if (sessionId !== activeSession) return;
         // ★ 釋放已開啟的相機串流，避免鏡頭燈持續亮著、串流被佔用
         stopCamera();
-        addLog('攝影機或 AI 模型啟動失敗');
-        setDetectionFailure('攝影機或 AI 模型啟動失敗，請確認鏡頭權限及網絡連線，或改用 Safari 再試一次');
+        addLog(`攝影機或 AI 模型啟動失敗：${err.message}`);
+        setDetectionFailure(err.message || '攝影機或 AI 模型啟動失敗，請確認鏡頭權限及網絡連線');
       }
     }
 
@@ -2266,8 +3569,37 @@
       };
     }
 
-    function warmMobileAudio() {
+    function warmMobileAudio(event = null) {
       ensureAudioContext();
+      const shouldUnlockLocalPrompt = !event || event.target?.id === 'startBtn'
+        || event.target?.closest('.camera-box');
+      if (shouldUnlockLocalPrompt && !localPromptAudioUnlocked && !localPromptAudioUnlocking) {
+        localPromptAudioUnlocking = true;
+        const unlockGeneration = localPromptPlaybackGeneration;
+        localPromptAudio.muted = true;
+        localPromptAudio.src = LOCAL_PROMPTS.obstacleAhead;
+        localPromptAudio.load();
+        const playback = localPromptAudio.play();
+        if (playback && typeof playback.then === 'function') {
+          playback.then(() => {
+            if (localPromptPlaybackGeneration === unlockGeneration) {
+              localPromptAudio.pause();
+              localPromptAudio.muted = false;
+            }
+            localPromptAudioUnlocked = true;
+          }).catch(error => {
+            localPromptAudio.muted = false;
+            console.warn('Local prompt audio could not be unlocked.', error);
+          }).finally(() => {
+            localPromptAudioUnlocking = false;
+          });
+        } else {
+          localPromptAudio.pause();
+          localPromptAudio.muted = false;
+          localPromptAudioUnlocked = true;
+          localPromptAudioUnlocking = false;
+        }
+      }
       if ('speechSynthesis' in window) {
         const silentUtterance = new SpeechSynthesisUtterance(' ');
         silentUtterance.volume = 0;
@@ -2276,11 +3608,16 @@
       }
     }
 
-    function stopCamera() {
+    function stopCamera(announcePaused = false) {
+      const shouldAnnouncePause = announcePaused && started;
       started = false;
+      cameraGeneration++;
       activeSession++;
       calibrationGeneration++;
       calibrationInProgress = false;
+      depthLoadGeneration++;
+      depthLoading = false;
+      depthLoadPromise = null;
       modelLoadGeneration++;
       modelLoadWork = null;
       modelPromise = null;
@@ -2299,17 +3636,28 @@
         video.srcObject.getTracks().forEach(track => track.stop());
         video.srcObject = null;
       }
+      terminateVisionWorker();
+      backendSwitchInProgress = false;
+      visionAcceptResults = false;
+      backendSwitchBtn.hidden = true;
+      backendSwitchBtn.disabled = false;
+      backendSwitchBtn.textContent = '切換偵測模式';
       const ctx = overlay.getContext('2d');
       ctx.clearRect(0, 0, overlay.width, overlay.height);
       video.removeAttribute('src');
       video.load();
       prevFrame = null;
       detectionModel = null;
-      // 注意：detecting 與 depthBusy 不在此重置。
-      // 若舊推論仍在背景執行，讓它自己的 finally 解鎖，
-      // 避免「秒停秒開」時新推論撞上仍在跑的舊推論（同一個 session 不可重入）。
+      depthDisabled = false;
+      depthDisabledReason = '';
+      depthSession = null;
+      depthAvailable = false;
+      latestDepthDisparities = new Map();
+      latestDepthGroundPlane = null;
+      latestDepthTime = 0;
+      latestDepthFrameId = null;
       trackedObstacles.clear();
-      distanceHistory.clear();
+      displayedRiskRank = 0;
       lastDistancePulseTime = 0;
       lastEstimatedDistance = null;
       lastDetectedObject = '';
@@ -2322,19 +3670,27 @@
       previewBtn.disabled = true;
       previewBtn.textContent = '預覽畫面';
       nextDetectionDelay = 1000 / 10;
-      distanceValue.textContent = '--';
-      fpsValue.textContent = '--';
-      setRisk('安全', '系統已就緒');
-      statusText.textContent = '待機中';
+      updateUiText(distanceValue, '--', true);
+      updateUiText(fpsValue, '--', true);
       detectValue.textContent = '無';
-      warningText.textContent = '系統已就緒';
-      lastAlert.textContent = '尚未偵測';
+      if (shouldAnnouncePause) {
+        setRisk('安全', '偵測已暫停');
+        riskValue.textContent = '已暫停';
+        statusText.textContent = '偵測已暫停';
+        statusDot.className = 'dot warning';
+        warningText.textContent = '偵測已暫停';
+        lastAlert.textContent = '偵測已暫停';
+        announcePrompt('detectionPaused', '偵測已暫停', true);
+      } else {
+        setRisk('安全', '系統已就緒');
+        statusText.textContent = '待機中';
+        warningText.textContent = '系統已就緒';
+        lastAlert.textContent = '尚未偵測';
+      }
       log.replaceChildren();
       kimiBusy = false;
       lastDetectionCompletedAt = 0;
       measuredDetectionFps = 0;
-      modelRecoveryInProgress = false;
-      modelRecoveryAttempts = 0;
       modelRecoveryDisabled = false;
       consecutiveTimeoutRecoveries = 0;
       kimiStatus.textContent = '輸入 API key 後，可按鈕或快速點擊螢幕兩下分析環境。';
@@ -2366,7 +3722,7 @@
         return;
       }
       if (tapCount === 3) {
-        if (started) stopCamera();
+        if (started) stopCamera(true);
         else void startCamera();
         return;
       }
@@ -2404,7 +3760,15 @@
     document.addEventListener('touchstart', warmMobileAudio, { passive: true, once: true });
     document.addEventListener('pointerdown', warmMobileAudio, { passive: true, once: true });
     document.getElementById('startBtn').addEventListener('click', startCamera);
-    document.getElementById('stopBtn').addEventListener('click', stopCamera);
+    document.getElementById('stopBtn').addEventListener('click', () => stopCamera(true));
+    testPromptBtn.addEventListener('click', () => {
+      promptStatus.textContent = '正在播放廣東話提示音';
+      void playLocalPrompt('obstacleAhead', true).then(played => {
+        promptStatus.textContent = played
+          ? '提示音播放完成'
+          : '提示音播放失敗，請確認裝置音量與瀏覽器音效權限';
+      });
+    });
     exportBtn.addEventListener('click', exportExperimentData);
     markGroundTruthBtn.addEventListener('click', () => {
       const trueDistance = Number(groundTruthInput.value);
@@ -2444,7 +3808,7 @@
     const offlineVersion = document.getElementById('offlineVersion');
     const offlineRetryBtn = document.getElementById('offlineRetryBtn');
 
-    function updateOfflineStatus(status, version = 'v21') {
+    function updateOfflineStatus(status, version = APP_RELEASE_VERSION) {
       offlineStatus.className = `offline-status ${status}`;
       offlineVersion.textContent = `版本：${version}`;
       offlineRetryBtn.hidden = status !== 'failed';
@@ -2452,6 +3816,8 @@
         offlineStatusText.textContent = '正在下載離線資源，請保持連線';
       } else if (status === 'ready') {
         offlineStatusText.textContent = '離線資源已完整保存，可以斷網';
+      } else if (status === 'unsupported') {
+        offlineStatusText.textContent = '此瀏覽器或連線環境不支援離線使用';
       } else {
         offlineStatusText.textContent = '下載失敗，尚未能離線使用';
       }
@@ -2474,7 +3840,7 @@
     if ('serviceWorker' in navigator && window.isSecureContext) {
       navigator.serviceWorker.addEventListener('message', event => {
         if (event.data?.type === 'offline-status'
-          && event.data.version === 'v21'
+          && event.data.version === APP_RELEASE_VERSION
           && (event.data.status !== 'ready'
             || (navigator.serviceWorker.controller && event.source === navigator.serviceWorker.controller))) {
           updateOfflineStatus(event.data.status, event.data.version);
@@ -2482,7 +3848,7 @@
       });
       navigator.serviceWorker.register('./sw.js')
         .then(registration => {
-          offlineVersion.textContent = `版本：${registration.active?.scriptURL ? 'v21' : '下載中'}`;
+          offlineVersion.textContent = `版本：${registration.active?.scriptURL ? APP_RELEASE_VERSION : '下載中'}`;
           if (registration.active && navigator.serviceWorker.controller) {
             registration.active.postMessage({ type: 'offline-status' });
           }
@@ -2492,7 +3858,7 @@
           updateOfflineStatus('failed');
         });
     } else {
-      updateOfflineStatus('failed', '不支援');
+      updateOfflineStatus('unsupported', '不支援');
     }
   </script>
 </body>

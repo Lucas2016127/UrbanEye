@@ -1,15 +1,19 @@
 const CACHE_PREFIX = 'urbaneye-cache-';
-const CACHE_VERSION = 'v21';
+const CACHE_VERSION = 'v31';
 const CACHE_NAME = `${CACHE_PREFIX}${CACHE_VERSION}`;
 const LEGACY_CACHE_NAMES = ['macau-guide-v17'];
 const APP_SHELL = [
   './',
   './index.html',
   './first_part.html',
+  './vision-worker.js',
   './manifest.json',
-  './vendor/onnxruntime/ort.min.js',
+  './vendor/onnxruntime/ort.wasm.min.js',
   './vendor/onnxruntime/ort-wasm-simd-threaded.mjs',
   './vendor/onnxruntime/ort-wasm-simd-threaded.wasm',
+  './vendor/onnxruntime/webgpu/ort.webgpu.min.js',
+  './vendor/onnxruntime/webgpu/ort-wasm-simd-threaded.jsep.mjs',
+  './vendor/onnxruntime/webgpu/ort-wasm-simd-threaded.jsep.wasm',
   './vendor/tensorflow/tf.min.js',
   './vendor/tensorflow/coco-ssd.min.js',
   './vendor/tensorflow/coco-ssd/model.json',
@@ -19,7 +23,19 @@ const APP_SHELL = [
   './vendor/tensorflow/coco-ssd/group1-shard4of5',
   './vendor/tensorflow/coco-ssd/group1-shard5of5',
   './models/obstacle-yolo/yolov11best.onnx',
-  './vendor/depth-anything/model_quantized.onnx'
+  './models/obstacle-yolo/model-manifest.json',
+  './vendor/depth-anything/model_quantized.onnx',
+  './assets/audio/obstacle-ahead.wav',
+  './assets/audio/head-height-obstacle.wav',
+  './assets/audio/distance-uncertain.wav',
+  './assets/audio/engine-switching.wav',
+  './assets/audio/detection-paused.wav',
+  './assets/audio/emergency-stop.wav',
+  './assets/audio/obstacle-approaching.wav'
+];
+const VERSIONED_CONFIGS = [
+  { path: './manifest.json', versionKey: 'version' },
+  { path: './models/obstacle-yolo/model-manifest.json', versionKey: 'releaseVersion' }
 ];
 const CACHEABLE_EXTERNAL_HOSTS = new Set([
   'storage.googleapis.com',
@@ -118,6 +134,18 @@ async function getMissingResources(cache) {
   for (const resource of APP_SHELL) {
     const response = await cache.match(resource);
     if (!response || !response.ok) missing.push(resource);
+  }
+  for (const config of VERSIONED_CONFIGS) {
+    const response = await cache.match(config.path);
+    if (!response || !response.ok) continue;
+    try {
+      const value = await response.json();
+      if (value[config.versionKey] !== CACHE_VERSION) {
+        missing.push(`${config.path} (version mismatch)`);
+      }
+    } catch (error) {
+      missing.push(`${config.path} (invalid JSON: ${error.message})`);
+    }
   }
   return missing;
 }

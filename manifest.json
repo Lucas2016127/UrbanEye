@@ -1,4 +1,5 @@
 {
+  "version": "v31",
   "name": "澳門導盲助手",
   "short_name": "導盲助手",
   "description": "使用手機鏡頭、地面幾何測距、TTC 和語音提示協助辨識前方障礙物",

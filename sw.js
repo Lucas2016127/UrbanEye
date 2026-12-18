@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'urbaneye-cache-';
-const CACHE_VERSION = 'v39';
+const CACHE_VERSION = 'v41';
 const CACHE_NAME = `${CACHE_PREFIX}${CACHE_VERSION}`;
 const LEGACY_CACHE_NAMES = ['macau-guide-v17'];
 const APP_SHELL = [
@@ -26,6 +26,8 @@ const APP_SHELL = [
   './models/obstacle-yolo/model-manifest.json',
   './vendor/depth-anything/model_quantized.onnx',
   './assets/audio/obstacle-ahead.wav',
+  './assets/audio/distance-yue.wav',
+  './assets/audio/distance-yue.json',
   './assets/audio/head-height-obstacle.wav',
   './assets/audio/distance-uncertain.wav',
   './assets/audio/engine-switching.wav',

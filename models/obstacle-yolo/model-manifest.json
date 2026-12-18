@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "releaseVersion": "v39",
+  "releaseVersion": "v41",
   "modelUrl": "./models/obstacle-yolo/yolov11best.onnx",
   "inputSize": 320,
   "classNames": [

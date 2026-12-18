@@ -560,6 +560,8 @@
     let audioContext = null;
     const localPromptAudio = document.createElement('audio');
     localPromptAudio.preload = 'auto';
+    let distanceAudio = null;
+    let distanceAudioLoading = false;
     let activeLocalPromptFinish = null;
     let lastLocalPromptTime = 0;
     let localPromptAudioUnlocked = false;
@@ -613,9 +615,9 @@
     const GROUND_PLANE_EMA_ALPHA = 0.35;
     const GROUND_SLOPE_PROMPT_THRESHOLD_DEG = 8;
     const GROUND_SLOPE_PROMPT_COOLDOWN_MS = 15000;
-    const ORIENTATION_WATCHDOG_INVALID_MS = 1500;
-    const ORIENTATION_WATCHDOG_ROLL_LIMIT_DEG = 35;
-    const ORIENTATION_WATCHDOG_PITCH_LIMIT_DEG = 45;
+    const ORIENTATION_WATCHDOG_INVALID_MS = 2000;
+    const ORIENTATION_WATCHDOG_LIMIT_DEG = 60;
+    const ORIENTATION_WATCHDOG_RECOVERY_DEG = 50;
     const pitchAngleSamples = [];
     const groundErrorLogTimes = new Map();
     let pitchSampleTimer = null;
@@ -624,7 +626,7 @@
     let kimiBusy = false;
     let kimiLastRequest = 0;
     const KIMI_COOLDOWN_MS = 2000;
-    const APP_RELEASE_VERSION = 'v39';
+    const APP_RELEASE_VERSION = 'v41';
     // 幾何公式（地面 / 高度）信心約 0.3–0.6；門檻過高會令距離永遠顯示「不確定」
     const MIN_REPORTED_DISTANCE_CONFIDENCE = 0.3;
     const NEAR_DISTANCE_CONFIDENCE = 0.45;
@@ -733,6 +735,8 @@
     let waitingForVideo = false;
     let rollAvailable = false;
     let orientationInvalidSince = null;
+    let gravityTiltDeg = null;
+    let gravityTiltAt = -Infinity;
     let orientationWatchdogPaused = false;
     let orientationWatchdogResumeAlertPending = false;
     let orientationListenerStarted = false;
@@ -816,6 +820,7 @@
     languageSelect.value = speechLanguage;
     languageSelect.addEventListener('change', () => {
       speechLanguage = languageSelect.value;
+      if (started) void preloadDistanceAudio();
       localStorage.setItem('speechLanguage', speechLanguage);
       if ('speechSynthesis' in window) window.speechSynthesis.cancel();
       updateVoiceStatus();
@@ -1005,8 +1010,16 @@
 
     function updateOrientationWatchdog(now = performance.now()) {
       if (!started || !orientationAvailable) return;
-      const outsideRange = Math.abs(devicePitchDeg) > ORIENTATION_WATCHDOG_PITCH_LIMIT_DEG
-        || (rollAvailable && Math.abs(deviceRollDeg) > ORIENTATION_WATCHDOG_ROLL_LIMIT_DEG);
+      // 手機接近直立時，gamma 可能大幅跳動。若有近期穩定的重力讀數，
+      // 用它核對左右歪斜。只改提示判斷，保留測距所用的原始姿態。
+      const roll = rollAvailable ? Math.abs(deviceRollDeg) : 0;
+      const confirmedRoll = gravityTiltDeg !== null && now - gravityTiltAt <= 500
+        ? Math.min(roll, gravityTiltDeg) : roll;
+      const tilt = Math.max(Math.abs(devicePitchDeg), confirmedRoll);
+      // 回正門檻稍低，避免在 60° 附近反覆播報。
+      const outsideRange = orientationWatchdogPaused
+        ? tilt > ORIENTATION_WATCHDOG_RECOVERY_DEG
+        : tilt >= ORIENTATION_WATCHDOG_LIMIT_DEG;
       if (!outsideRange) {
         orientationInvalidSince = null;
         if (orientationWatchdogPaused) {
@@ -1095,6 +1108,10 @@
       const az = acceleration?.z;
       if (orientationReferenceSet && [ax, ay, az].every(Number.isFinite)) {
         const magnitude = Math.hypot(ax, ay, az);
+        if (magnitude > 8.8 && magnitude < 10.8) {
+          gravityTiltDeg = Math.atan2(Math.hypot(ax, az), Math.abs(ay)) * 180 / Math.PI;
+          gravityTiltAt = performance.now();
+        }
         const accelPitch = Math.atan2(az, Math.hypot(ax, ay)) * 180 / Math.PI;
         const accelRoll = Math.atan2(ax, Math.hypot(ay, az)) * 180 / Math.PI;
         if (!accelerometerAngleOffset) {
@@ -1129,6 +1146,8 @@
     }
 
     function resetPose() {
+      gravityTiltDeg = null;
+      gravityTiltAt = -Infinity;
       orientationAvailable = rollAvailable = orientationReferenceSet = false;
       devicePitchDeg = deviceRollDeg = angularSpeedDegPerSec = lastMotionTimestamp = 0;
       lastPoseSampleAt = -Infinity;
@@ -1152,7 +1171,7 @@
       if (fromSensor) lastPoseSampleAt = time;
       expirePose(time);
       if (expireGroundPlane(time)) renderPoseStatus();
-      updateOrientationWatchdog(time);
+      if (fromSensor) updateOrientationWatchdog(time);
       if (!fromSensor || !orientationAvailable || !Number.isFinite(devicePitchDeg)) return;
       const lastSample = pitchAngleSamples[pitchAngleSamples.length - 1];
       if (lastSample && time - lastSample.time < PITCH_SAMPLE_INTERVAL_MS) return;
@@ -1529,7 +1548,60 @@
       URL.revokeObjectURL(url);
     }
 
-    function playLocalPrompt(promptName, urgent = false) {
+    async function preloadDistanceAudio() {
+      if (speechLanguage !== 'yue-HK' || distanceAudio || distanceAudioLoading) return;
+      distanceAudioLoading = true;
+      try {
+        const [wav, json] = await Promise.all([
+          fetch('./assets/audio/distance-yue.wav'),
+          fetch('./assets/audio/distance-yue.json')
+        ]);
+        if (!wav.ok || !json.ok) throw new Error('Missing distance audio');
+        const [bytes, index] = await Promise.all([wav.arrayBuffer(), json.json()]);
+        const header = new DataView(bytes);
+        if (header.getUint32(0) !== 0x52494646 || header.getUint32(36) !== 0x64617461
+          || header.getUint32(40, true) + 44 !== bytes.byteLength) {
+          throw new Error('Invalid distance WAV');
+        }
+        distanceAudio = { bytes, index };
+      } catch (error) {
+        console.warn('Distance audio unavailable. Using speech synthesis.', error);
+      } finally {
+        distanceAudioLoading = false;
+      }
+    }
+
+    // 同一個 22.05 kHz 單聲道 PCM 音檔。直接拼接已對齊音量的語音，
+    // 省去提示末端約 0.4 秒的靜音及切換手機語音引擎的等候時間。
+    function buildDistancePrompt(promptName, distance) {
+      if (!distanceAudio || !Number.isFinite(distance)
+        || !['obstacleAhead', 'headHeightObstacle'].includes(promptName)
+        || typeof URL.createObjectURL !== 'function' || typeof Blob !== 'function') return null;
+      const tenths = Number(distance.toFixed(1).replace('.', ''));
+      if (!Number.isInteger(tenths) || tenths < 1 || tenths > 600) return null;
+      const { bytes, index } = distanceAudio;
+      // 0.1–9.9 米用完整句，較遠距離用整數前段配合小數及單位。
+      const keys = tenths < 100
+        ? [promptName, 'd' + tenths]
+        : [promptName, 'p' + Math.floor(tenths / 10), 's' + (tenths % 10)];
+      const chunks = [];
+      let size = 0;
+      for (const key of keys) {
+        const range = index?.[key];
+        if (!Array.isArray(range)) return null;
+        const [start, end] = range;
+        if (!Number.isInteger(start) || !Number.isInteger(end) || start < 44
+          || end <= start || end > bytes.byteLength || start % 2 || end % 2) return null;
+        chunks.push(new Uint8Array(bytes, start, end - start));
+        size += end - start;
+      }
+      const header = new DataView(bytes.slice(0, 44));
+      header.setUint32(4, 36 + size, true);
+      header.setUint32(40, size, true);
+      return new Blob([header, ...chunks], { type: 'audio/wav' });
+    }
+
+    function playLocalPrompt(promptName, urgent = false, clip = null) {
       const source = LOCAL_PROMPTS[promptName];
       if (!source) throw new Error(`Unknown local prompt: ${promptName}`);
       if (emergencySpeechActive) return Promise.resolve(null);
@@ -1551,7 +1623,8 @@
       if (activeLocalPromptFinish) activeLocalPromptFinish(null);
       localPromptAudio.pause();
       localPromptAudio.muted = false;
-      localPromptAudio.src = source;
+      const clipUrl = clip ? URL.createObjectURL(clip) : null;
+      localPromptAudio.src = clipUrl || source;
       localPromptAudio.load();
       lastLocalPromptTime = now;
       return new Promise(resolve => {
@@ -1561,6 +1634,7 @@
           if (settled) return;
           settled = true;
           if (finishTimer) clearTimeout(finishTimer);
+          if (clipUrl) URL.revokeObjectURL(clipUrl);
           localPromptAudio.removeEventListener('ended', onEnded);
           localPromptAudio.removeEventListener('error', onError);
           if (activeLocalPromptFinish === finish) {
@@ -1599,22 +1673,27 @@
     }
 
     function announcePrompt(promptName, fallbackText, urgent = false, distance = null) {
+      const hasDistance = Number.isFinite(distance);
       if (speechLanguage !== 'yue-HK') {
-        speak(fallbackText, urgent);
+        speak(fallbackText, urgent, hasDistance && /\d/.test(fallbackText));
         return;
       }
+      if (emergencySpeechActive) return;
       const generation = speechAnnouncementGeneration;
-      void playLocalPrompt(promptName, urgent).then(played => {
+      const clip = buildDistancePrompt(promptName, distance);
+      void playLocalPrompt(promptName, urgent, clip).then(played => {
         if (generation !== speechAnnouncementGeneration) return;
         if (played === false) {
-          speak(fallbackText, urgent);
-        } else if (played && Number.isFinite(distance)) {
-          speak(`約 ${distance.toFixed(1)} 米`, true);
+          const text = hasDistance && !/\d/.test(fallbackText)
+            ? `${fallbackText}約${distance.toFixed(1)}米。` : fallbackText;
+          speak(text, urgent, hasDistance);
+        } else if (played && !clip && hasDistance) {
+          speak(`約 ${distance.toFixed(1)} 米`, true, true);
         }
       });
     }
 
-    function speak(text, urgent = false) {
+    function speak(text, urgent = false, isDistance = false) {
       try {
         if (!('speechSynthesis' in window)) return;
         if (emergencySpeechActive) return;
@@ -1630,7 +1709,8 @@
         msg.lang = speechLanguage;
         const voice = findVoice(speechLanguage);
         if (voice) msg.voice = voice;
-        msg.rate = 1.0;
+        msg.rate = isDistance ? 1.25 : 1.0;
+        if (isDistance && speechLanguage === 'yue-HK') msg.volume = 0.55;
         msg.pitch = 1.0;
         window.speechSynthesis.speak(msg);
       } catch (error) {
@@ -4341,6 +4421,7 @@
       if (started) return;
       prepareVideoForIOS();
       warmMobileAudio();
+      void preloadDistanceAudio();
       started = true;
       resetPose();
       waitingForVideo = false;

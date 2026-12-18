@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "releaseVersion": "v39",
+  "modelUrl": "./models/obstacle-yolo/yolov11best.onnx",
+  "inputSize": 320,
+  "classNames": [
+    "balcony_cage",
+    "construction_barrier",
+    "hanging_branc",
+    "motorcycle",
+    "pedestrian_guardrail",
+    "protruding_signboard",
+    "scaffolding",
+    "utility_pole"
+  ],
+  "labels": {
+    "balcony_cage": "露台鐵籠",
+    "construction_barrier": "施工路障",
+    "hanging_branc": "懸空樹枝",
+    "motorcycle": "電單車",
+    "pedestrian_guardrail": "行人護欄",
+    "protruding_signboard": "凸出招牌",
+    "scaffolding": "棚架",
+    "utility_pole": "電線桿"
+  },
+  "heights": {
+    "balcony_cage": 1.2,
+    "construction_barrier": 1.0,
+    "hanging_branc": 0.6,
+    "motorcycle": 1.2,
+    "pedestrian_guardrail": 1.1,
+    "protruding_signboard": 0.6,
+    "scaffolding": 2.5,
+    "utility_pole": 2.5
+  },
+  "priorities": {
+    "balcony_cage": 1.1,
+    "construction_barrier": 1.1,
+    "hanging_branc": 1.2,
+    "motorcycle": 1.0,
+    "pedestrian_guardrail": 1.2,
+    "protruding_signboard": 1.2,
+    "scaffolding": 1.1,
+    "utility_pole": 1.0
+  },
+  "airborneClasses": [
+    "hanging_branc",
+    "protruding_signboard",
+    "balcony_cage"
+  ],
+  "thinDepthClasses": [
+    "hanging_branc",
+    "protruding_signboard",
+    "balcony_cage",
+    "scaffolding"
+  ],
+  "preprocess": {
+    "colorOrder": "RGB",
+    "scale": 0.00392156862745098,
+    "mean": [0, 0, 0],
+    "std": [1, 1, 1],
+    "resize": "stretch",
+    "confidenceThreshold": 0.35,
+    "nmsIouThreshold": 0.45
+  }
+}
